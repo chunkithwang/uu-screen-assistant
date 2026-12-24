@@ -1,0 +1,68 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net"
+	"testing"
+)
+
+func TestSize(t *testing.T) {
+	for _, f := range [][]byte{nil, []byte("UUS"), frame(9999, 1080), frame(600, 360), frame(1920, 0), []byte("bad magic")} {
+		if _, _, err := readFrame(bytes.NewReader(f)); err == nil {
+			t.Fatal("invalid size accepted")
+		}
+	}
+	w, h, err := readFrame(bytes.NewReader(frame(1440, 900)))
+	if err != nil || w != 1440 || h != 900 {
+		t.Fatal("size")
+	}
+}
+func TestIdentity(t *testing.T) {
+	for _, id := range []string{"", "different", "selected"} {
+		var out bytes.Buffer
+		b := bridge{role: "receive", selected: "selected", addresses: map[string]string{"selected": "100.64.0.1", "different": "100.64.0.2"}, out: json.NewEncoder(&out)}
+		a, c := net.Pipe()
+		done := make(chan struct{})
+		go func() { b.receive(c, id); close(done) }()
+		a.Write(frame(1920, 1080))
+		var ack [1]byte
+		a.Read(ack[:])
+		a.Close()
+		<-done
+		if (out.Len() > 0) != (id == "selected") || (ack[0] == 1) != (id == "selected") {
+			t.Fatal(id)
+		}
+		b.addresses = nil
+		if b.allowed(id) {
+			t.Fatal("disconnected")
+		}
+	}
+}
+
+func TestTransitionFeedback(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		a, c := net.Pipe()
+		var buf bytes.Buffer
+		b := bridge{role: "receive", selected: "p", addresses: map[string]string{"p": "100.64.0.1"}, out: json.NewEncoder(&buf), replies: make(chan command, 4)}
+		go b.receive(c, "p")
+		a.Write(frame(1920, 1080))
+		var ack [1]byte
+		if _, err := a.Read(ack[:]); err != nil || ack[0] != 1 {
+			t.Fatal("ack")
+		}
+		b.replies <- command{Peer: "p", Request: 20, Phase: "begin"}
+		if change {
+			b.replies <- command{Peer: "p", Request: 1, Phase: "begin"}
+		}
+		b.replies <- command{Peer: "p", Request: 1, Phase: "end"}
+		n, _ := a.Read(ack[:])
+		if (n == 1 && ack[0] == 2) != change {
+			t.Fatal("incorrect transition")
+		}
+		if n, _ := a.Read(ack[:]); n != 0 {
+			t.Fatal("unexpected event")
+		}
+		a.Close()
+	}
+}

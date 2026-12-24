@@ -1,0 +1,48 @@
+import Foundation
+
+enum SyncRole: String {
+    case idle, send, receive, mixed, unavailable, pending, multiple
+    var wire: String {
+        switch self {
+        case .send: return "send"
+        case .receive, .mixed: return "receive"
+        default: return "idle"
+        }
+    }
+    var title: String {
+        switch self {
+        case .idle: return "等待 UU 连接"
+        case .send: return "控制端 · 发送窗口尺寸"
+        case .receive: return "被控端 · 接收窗口尺寸"
+        case .mixed: return "双向连接 · 优先接收尺寸"
+        case .pending: return "切换中 · 暂停同步"
+        case .unavailable: return "被控端 · 需要显示器后台"
+        case .multiple: return "多台设备连入 · 暂停同步"
+        }
+    }
+    static func resolve(incoming: Int?, outgoing: Bool, pending: Bool, active: Bool, installed: Bool) -> Self {
+        if let n = incoming, n > 1 { return .multiple }
+        if incoming == 1 {
+            guard installed else { return .unavailable }
+            guard active else { return .pending }
+            return outgoing ? .mixed : .receive
+        }
+        if pending || active { return .pending }
+        return outgoing ? .send : .idle
+    }
+}
+
+struct DisplaySettings: Decodable {
+    let virtualTag: String
+    let virtualVendor, virtualModel: UInt32
+    static let local: Self = {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/UUDisplayGuard/displays.json")
+        if let data = try? Data(contentsOf: url),
+           let settings = try? JSONDecoder().decode(Self.self, from: data),
+           settings.virtualTag.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil {
+            return settings
+        }
+        return Self(virtualTag:"36",virtualVendor:2198,virtualModel:34415)
+    }()
+}

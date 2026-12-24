@@ -1,0 +1,20 @@
+<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>UU 屏幕助手</title>
+        <sparkle:bundleIdentifier>local.uudisplay.panel</sparkle:bundleIdentifier>
+        <item>
+            <title>1.2.0</title>
+            <pubDate>Thu, 24 Dec 2026 22:26:09 +0800</pubDate>
+            <sparkle:version>3</sparkle:version>
+            <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/chunkithwang/uu-screen-assistant/releases/download/v1.2.0/UU-Screen-Assistant-1.2.0-arm64.zip" length="9108146" type="application/octet-stream" sparkle:edSignature="7SYefLS9zLboL3W9gDVRCa+RZ5obGcllEE+eJYBDv94mhRwfDW3a+hqslyKMCqTxue2xwQyMV87sYXEVVAwiBw=="></enclosure>
+        </item>
+    </channel>
+</rss><!-- sparkle-signatures:
+edSignature: e99djLR0Uya/KS2wH7mXeg/PzGY3lE7LZxADsufxOm8bGyJkxdiVlJEvnD1hqw8+uociMHkXRVnfQx3LgjpSDw==
+length: 1242
+-->
