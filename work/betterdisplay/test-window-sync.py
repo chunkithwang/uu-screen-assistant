@@ -67,6 +67,20 @@ precondition(VirtualModes.extending(custom,with:screen,current:hd,history:histor
 let reordered = Array(history.list.reversed())
 let rotated = VirtualModes.extending(reordered,with:Viewport(1212,794),current:Viewport(1300,820),history:history)!
 precondition(rotated.generated.count == 16 && rotated.list.contains(Viewport(1212,794)) && rotated.list.count == reordered.count)
+// Refreshing an already-present mode toggles a harmless generated sentinel without touching user modes
+let baseWithCustom = old + [Viewport(2274, 1177)]
+let baseHistory = VirtualModes.History(list: baseWithCustom, generated: [Viewport(2274, 1177)])
+precondition(VirtualModes.refreshing(baseWithCustom, keeping: wide, current: wide, history: baseHistory) == nil)
+let ref1 = VirtualModes.refreshing(baseWithCustom, keeping: wide, current: Viewport(2274, 1177), history: baseHistory)!
+precondition(ref1.list != baseWithCustom && ref1.list.contains(wide) && ref1.list.contains(Viewport(2274, 1177)))
+precondition(old.allSatisfy { ref1.list.contains($0) })
+let ref2 = VirtualModes.refreshing(ref1.list, keeping: Viewport(2274, 1177), current: wide, history: ref1)!
+precondition(ref2.list == baseWithCustom && ref2.generated == [Viewport(2274, 1177)])
+// If desired itself is 1024x640, refreshing picks an alternate sentinel instead of removing desired
+let withTiny = old + [Viewport(1024, 640)]
+let tinyHist = VirtualModes.History(list: withTiny, generated: [Viewport(1024, 640)])
+let refTiny = VirtualModes.refreshing(withTiny, keeping: Viewport(1024, 640), current: wide, history: tinyHist)!
+precondition(refTiny.list.contains(Viewport(1024, 640)) && refTiny.list.contains(Viewport(1024, 642)))
 let applyOk = VirtualModes.ApplyState()
 precondition(!applyOk.failed)
 applyOk.finish(ok: true)

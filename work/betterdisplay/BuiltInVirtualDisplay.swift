@@ -168,6 +168,7 @@ final class BuiltInVirtualDisplay {
     private let lifecycleQueue = DispatchQueue(label: "local.uudisplay.builtin.lifecycle", qos: .userInitiated)
     private let stateLock = NSLock()
     private var closed = false
+    private var serialSequence: UInt32 = 0
     private var handle: UnsafeMutableRawPointer?
     private var activeID: CGDirectDisplayID = 0
     private var origin: Origin?
@@ -353,10 +354,11 @@ final class BuiltInVirtualDisplay {
         }
     }
 
-    private func createDisplay() -> (UnsafeMutableRawPointer, CGDirectDisplayID, BuiltInModeBook)? {
-        let book = BuiltInModeBook()
+    private func createDisplay(book: BuiltInModeBook = BuiltInModeBook()) -> (UnsafeMutableRawPointer, CGDirectDisplayID, BuiltInModeBook)? {
+        let serial = Self.serialNum &+ serialSequence
+        serialSequence &+= 1
         guard let h = Self.displayName.withCString({ cstr in
-            UUVirtualDisplayCreate(Self.vendorID, Self.modelID, Self.serialNum, cstr, Self.maxPixelsWide, Self.maxPixelsHigh)
+            UUVirtualDisplayCreate(Self.vendorID, Self.modelID, serial, cstr, Self.maxPixelsWide, Self.maxPixelsHigh)
         }) else { return nil }
         let id = UUVirtualDisplayGetID(h)
         guard id != 0, Self.pushModes(h, book.allModes) else {
@@ -366,7 +368,87 @@ final class BuiltInVirtualDisplay {
         return (h, id, book)
     }
 
-    // MARK: - In-Place Hot Mode Update
+    // MARK: - Swap-Recreate & In-Place Mode Update
+
+    // Creates a fresh CGVirtualDisplay with a new displayID, applies the target 2x HiDPI mode,
+    // promotes it to main, and destroys the previous virtual display (~150ms). Changing displayID
+    // forces UURemoteServer's SCStream to restart at the exact new resolution with zero black borders.
+    func recreateForMode(_ desired: Viewport, current: Viewport?) -> Snapshot? {
+        lifecycleQueue.sync {
+            guard !isClosed, let oldHandle = handle, activeID != 0, let currentOrigin = origin else { return nil }
+            let oldID = activeID
+            var nextBook = modeBook
+            if !nextBook.allModes.contains(desired) {
+                guard nextBook.include(desired, current: current) else { return nil }
+            }
+            guard let created = createDisplay(book: nextBook) else { return nil }
+            let (newHandle, newID, updatedBook) = created
+            guard newID != activeID else {
+                UUVirtualDisplayDestroy(newHandle)
+                return nil
+            }
+
+            var targetMode: CGDisplayMode?
+            for _ in 0..<40 {
+                if isClosed {
+                    UUVirtualDisplayDestroy(newHandle)
+                    return nil
+                }
+                if Self.onlineDisplays().contains(newID) {
+                    let modes = Self.hidpiModes(for: newID)
+                    if let matched = modes.filter({ $0.width == desired.width && $0.height == desired.height })
+                        .min(by: { abs($0.refreshRate - 60) < abs($1.refreshRate - 60) }) {
+                        targetMode = matched
+                        break
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            guard let mode = targetMode, !isClosed else {
+                UUVirtualDisplayDestroy(newHandle)
+                return nil
+            }
+
+            // Set desired 2x HiDPI mode on the new display before promoting it to main.
+            var modeCfg: CGDisplayConfigRef?
+            if CGBeginDisplayConfiguration(&modeCfg) == .success, let modeCfg {
+                if CGConfigureDisplayWithDisplayMode(modeCfg, newID, mode, nil) == .success {
+                    _ = CGCompleteDisplayConfiguration(modeCfg, .forSession)
+                } else {
+                    CGCancelDisplayConfiguration(modeCfg)
+                }
+            }
+
+            let savedLayout: [DisplayPlacement] = {
+                if case .coexist(_, let layout) = currentOrigin { return layout }
+                return []
+            }()
+            _ = Self.promoteVirtualDisplay(newID, savedLayout: savedLayout)
+            for _ in 0..<20 {
+                if isClosed { break }
+                if CGMainDisplayID() == newID { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            guard !isClosed else {
+                UUVirtualDisplayDestroy(newHandle)
+                return nil
+            }
+
+            stateLock.lock()
+            handle = newHandle
+            activeID = newID
+            modeBook = updatedBook
+            stateLock.unlock()
+
+            UUVirtualDisplayDestroy(oldHandle)
+            // Wait briefly for WindowServer to remove the old virtual display from onlineDisplays().
+            for _ in 0..<20 {
+                if !Self.onlineDisplays().contains(oldID) { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            return Snapshot(displayID: newID, origin: currentOrigin)
+        }
+    }
 
     // Adds a new HiDPI mode to the existing CGVirtualDisplay without tearing down the display.
     // Serialized with lifecycle teardown so the CGVirtualDisplay handle can never be freed mid-call.
