@@ -7,6 +7,9 @@ root = Path(__file__).resolve().parent
 for name in ["WindowSync.swift","TailSync.swift"]:
     source=(root/name).read_text()
     assert "AXUIElementSetAttributeValue" not in source and "tail.autoFit" not in source
+window_sync_source = (root/"WindowSync.swift").read_text()
+assert "CGDisplaySetDisplayMode(" not in window_sync_source
+assert "CGCompleteDisplayConfiguration(config, .forSession)" in window_sync_source
 tests = """
 import Foundation
 import CoreGraphics
@@ -64,6 +67,13 @@ precondition(VirtualModes.extending(custom,with:screen,current:hd,history:histor
 let reordered = Array(history.list.reversed())
 let rotated = VirtualModes.extending(reordered,with:Viewport(1212,794),current:Viewport(1300,820),history:history)!
 precondition(rotated.generated.count == 16 && rotated.list.contains(Viewport(1212,794)) && rotated.list.count == reordered.count)
+let applyOk = VirtualModes.ApplyState()
+precondition(!applyOk.failed)
+applyOk.finish(ok: true)
+precondition(!applyOk.failed)
+let applyErr = VirtualModes.ApplyState()
+applyErr.finish(ok: false)
+precondition(applyErr.failed)
 let stamp = Date()
 var attempts = VirtualResize.Attempts()
 precondition(attempts.allow(viewport,session:stamp))

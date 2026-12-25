@@ -114,16 +114,45 @@ enum VirtualModes {
         return result.trimmingCharacters(in:.whitespacesAndNewlines)
     }
 
+    final class ApplyState {
+        private let lock = NSLock()
+        private var done = false
+        private var ok = false
+        func finish(ok: Bool) {
+            lock.lock()
+            self.ok = ok
+            self.done = true
+            lock.unlock()
+        }
+        var failed: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return done && !ok
+        }
+    }
+
     struct Plan {
         let next: History
         let file: URL
+        func record() {
+            if let data = try? JSONEncoder().encode(next) {
+                try? data.write(to:file,options:.atomic)
+            }
+        }
+        func applyAsync() -> ApplyState {
+            let state = ApplyState()
+            let listArg = "-resolutionList=" + encode(next.list)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = command("set", listArg) != nil
+                state.finish(ok: ok)
+            }
+            return state
+        }
         func apply() {
             // The authoritative result is the newly enumerated CoreGraphics
             // mode, not a successful CLI return code.
             guard command("set","-resolutionList="+encode(next.list)) != nil else { return }
-            if let data = try? JSONEncoder().encode(next) {
-                try? data.write(to:file,options:.atomic)
-            }
+            record()
         }
     }
 
@@ -224,6 +253,18 @@ enum VirtualResize {
         }
     }
 
+    private static func setDisplayMode(_ id: CGDirectDisplayID, mode: CGDisplayMode) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+        guard CGConfigureDisplayWithDisplayMode(config, id, mode, nil) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        // Use session scope instead of CGDisplaySetDisplayMode (kCGSConfigureForAppOnly)
+        // so macOS does not snap the virtual screen back to 2560x1440 when the panel restarts.
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+    }
+
     static func apply(_ size: Viewport, in dir: URL, attempts: inout Attempts, resolved: (Viewport) -> Void, beforeChange: () -> Bool = { true }) -> String {
         let waiting = "等待单台设备通过 UU 连入，且虚拟屏已接管"
         guard size.valid, active(dir) else { return waiting }
@@ -254,6 +295,7 @@ enum VirtualResize {
         }
         let desired = size.desktop ?? size
         var skipReason: String? = nil
+        var rebuilt = false
         if fresh, size.desktop != nil, !matches.contains(where:{ points($0) == desired }) {
             guard attempts.canBuild(now:ProcessInfo.processInfo.systemUptime) else {
                 attempts.lastDeferred()
@@ -264,11 +306,13 @@ enum VirtualResize {
                 skipReason = reason
             case .ready(let plan):
                 guard begin() else { attempts.lastDeferred(); return waiting }
-                plan.apply()
-                // The transient UU fallback display must never receive mode writes.
+                let applyState = plan.applyAsync()
+                // The transient WindowServer/UU fallback display must never receive mode writes.
+                // Poll at 50ms concurrently with the BetterDisplay CLI so we switch off its default
+                // 2560x1440 as soon as the rebuilt display appears, before UURemoteServer captures it.
                 var ready = 0
-                for _ in 0..<42 {
-                    Thread.sleep(forTimeInterval:0.1)
+                for _ in 0..<84 {
+                    Thread.sleep(forTimeInterval:0.05)
                     guard active(dir) else { return waiting }
                     let candidate = CGMainDisplayID()
                     guard onlyVirtual(candidate), let observed = CGDisplayCopyDisplayMode(candidate) else {
@@ -276,7 +320,11 @@ enum VirtualResize {
                         continue
                     }
                     let available = hidpi(candidate)
-                    guard available.contains(where:{ points($0) == desired }) else { ready = 0; continue }
+                    guard available.contains(where:{ points($0) == desired }) else {
+                        ready = 0
+                        if applyState.failed { break }
+                        continue
+                    }
                     ready = candidate == id ? ready+1 : 1
                     id = candidate
                     previous = observed
@@ -284,6 +332,8 @@ enum VirtualResize {
                     if ready >= 2 { break }
                 }
                 guard ready >= 2 else { return "未确认新增模式，保留当前画面，不重复重建" }
+                plan.record()
+                rebuilt = true
             }
         }
         guard let target = desired.best(in: matches.map(points), current: points(previous)),
@@ -303,14 +353,22 @@ enum VirtualResize {
             return "窗口 \(size.label) · 保留虚拟屏 \(points(previous).label)，等待窗口尺寸变化"
         }
         guard begin() else { return waiting }
-        guard CGDisplaySetDisplayMode(id, mode, nil) == .success else { return "虚拟屏模式切换失败" }
+        guard setDisplayMode(id, mode: mode) else { return "虚拟屏模式切换失败" }
         var confirmed = 0
         for _ in 0..<10 {
             Thread.sleep(forTimeInterval: 0.10)
             guard active(dir), onlyVirtual(id) else { return waiting }
             if let after = CGDisplayCopyDisplayMode(id), points(after) == target && after.pixelWidth == mode.pixelWidth {
                 confirmed += 1
-                if confirmed == 2 { resolved(target); return label }
+                if confirmed == 2 {
+                    if rebuilt {
+                        // After a virtual screen rebuild, UURemoteServer's SCStream stops with
+                        // frameStatus=7 and takes ~1.5-2.5s to re-attach to the new display ID.
+                        Thread.sleep(forTimeInterval: 0.9)
+                    }
+                    resolved(target)
+                    return label
+                }
             } else { confirmed = 0 }
         }
         // A slow or stale read must not cause a second display reconfiguration.
