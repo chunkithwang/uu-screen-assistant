@@ -29,7 +29,27 @@ final class TailSync: ObservableObject {
     private var standaloneProbe = StandaloneVirtualProbe()
     private var standaloneTarget: DisplaySettings?
     private var standaloneSessionStamp: Date?
+    private let builtInVirtualDisplay = BuiltInVirtualDisplay()
+    private var builtInAttemptedAt = -Double.infinity
+    private var builtInIdleTicks = 0
+    private var builtInSessionStamp: Date?
     @Published private(set) var unavailableHint = ""
+    @Published private(set) var builtInVirtualActive = false
+    @Published var builtInVirtual = UserDefaults.standard.object(forKey: "tail.builtInVirtual") as? Bool ?? true {
+        didSet {
+            defaults.set(builtInVirtual, forKey: "tail.builtInVirtual")
+            if !builtInVirtual {
+                worker.async {
+                    self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+                    self.builtInAttemptedAt = -Double.infinity
+                    self.builtInIdleTicks = 0
+                    DispatchQueue.main.async {
+                        self.builtInVirtualActive = self.builtInVirtualDisplay.isActive
+                    }
+                }
+            }
+        }
+    }
     @Published var effect = UserDefaults.standard.object(forKey:"tail.effect") as? Bool ?? true {
         didSet {
             defaults.set(effect,forKey:"tail.effect")
@@ -57,6 +77,10 @@ final class TailSync: ObservableObject {
     @Published private(set) var detectedWindows: [String] = []
     var readerConfigured: Bool { reader.configured && reader.installed }
     func finishReader() { reader.stop() }
+    func shutdown() {
+        reader.stop()
+        builtInVirtualDisplay.deactivate(forceImmediate: true)
+    }
     private var sending: Bool { role == .send }
     @Published private(set) var selected: String
     @Published private(set) var peerNames: [String: String]
@@ -153,8 +177,15 @@ final class TailSync: ObservableObject {
         needsPermission = false; role = .idle
         standaloneTarget = nil
         standaloneSessionStamp = nil
+        builtInSessionStamp = nil
+        builtInVirtualActive = false
         unavailableHint = ""
-        worker.async { self.standaloneProbe.reset() }
+        worker.async {
+            self.standaloneProbe.reset()
+            self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+            self.builtInAttemptedAt = -Double.infinity
+            self.builtInIdleTicks = 0
+        }
         if let child = process {
             DispatchQueue.main.asyncAfter(deadline: .now()+5) {
                 if child.isRunning { child.terminate() }
@@ -216,6 +247,7 @@ final class TailSync: ObservableObject {
         let paired = connected
         let targetName = selectedPeerName
         let previousTarget = standaloneTarget
+        let useBuiltIn = builtInVirtual
         worker.async {
             let trusted = report?.trusted == true
             let now = ProcessInfo.processInfo.systemUptime
@@ -242,30 +274,91 @@ final class TailSync: ObservableObject {
             if !self.standalone {
                 installed = true
                 active = guardActive
+                if guardActive && useBuiltIn && BuiltInVirtualDisplay.isSupported {
+                    if let snap = self.builtInVirtualDisplay.snapshot,
+                       BuiltInVirtualDisplay.onlineDisplays().contains(snap.displayID) {
+                        // Already running on built-in CGVirtualDisplay.
+                    } else if now - self.builtInAttemptedAt >= 5 {
+                        self.builtInAttemptedAt = now
+                        _ = self.builtInVirtualDisplay.activateHandoff(from: .local, guardDir: self.dir)
+                    }
+                } else {
+                    if self.builtInVirtualDisplay.isActive {
+                        self.builtInVirtualDisplay.deactivate(forceImmediate: !snapshot)
+                    }
+                    if !snapshot {
+                        self.builtInAttemptedAt = -Double.infinity
+                    }
+                }
             } else if incoming == 1 && trusted {
-                switch self.standaloneProbe.detect(now: now) {
-                case .matched(let settings):
+                self.builtInIdleTicks = 0
+                if useBuiltIn,
+                   let snap = self.builtInVirtualDisplay.snapshot,
+                   BuiltInVirtualDisplay.onlineDisplays().contains(snap.displayID) {
                     installed = true
                     active = true
-                    resolvedTarget = settings
-                case .multipleDisplays:
-                    installed = false
-                    active = false
-                    hint = "本机已被控制。检测到多块显示器在线；仅 BetterDisplay 虚拟屏单独在线时会自动同步分辨率，如需自动断开实体屏请安装显示器后台。"
-                case .notVirtual:
-                    installed = false
-                    active = false
-                    hint = "本机已被控制。当前主屏不是 BetterDisplay 虚拟屏；请切换到 BetterDisplay 虚拟屏，或安装并配置显示器后台。"
-                case .betterDisplayMissing:
-                    installed = false
-                    active = false
-                    hint = "本机已被控制。调整虚拟屏需要先安装 BetterDisplay 虚拟屏，或安装并配置显示器后台。"
+                } else {
+                    let probeResult = self.standaloneProbe.detect(now: now)
+                    switch probeResult {
+                    case .matched(let settings):
+                        if useBuiltIn && BuiltInVirtualDisplay.isSupported && now - self.builtInAttemptedAt >= 5 {
+                            self.builtInAttemptedAt = now
+                            _ = self.builtInVirtualDisplay.activateHandoff(from: settings, guardDir: nil)
+                        }
+                        if self.builtInVirtualDisplay.snapshot == nil {
+                            resolvedTarget = settings
+                        }
+                        installed = true
+                        active = true
+                    case .multipleDisplays, .notVirtual, .betterDisplayMissing:
+                        if useBuiltIn && BuiltInVirtualDisplay.isSupported {
+                            if self.builtInVirtualDisplay.snapshot == nil && now - self.builtInAttemptedAt >= 5 {
+                                self.builtInAttemptedAt = now
+                                _ = self.builtInVirtualDisplay.activateStandalone(allowPhysicalCoexist: true)
+                            }
+                            if self.builtInVirtualDisplay.snapshot != nil {
+                                installed = true
+                                active = true
+                            } else {
+                                installed = false
+                                active = false
+                                hint = "本机已被控制，但无法创建内置虚拟屏。请检查系统显示状态，或改用 BetterDisplay 虚拟屏。"
+                            }
+                        } else {
+                            installed = false
+                            active = false
+                            switch probeResult {
+                            case .multipleDisplays:
+                                hint = "本机已被控制。检测到多块显示器在线；可开启下方「内置虚拟屏」，或仅保留 BetterDisplay 虚拟屏在线。"
+                            case .notVirtual:
+                                hint = "本机已被控制。当前主屏不是虚拟屏；可开启下方「内置虚拟屏」，或切换到 BetterDisplay 虚拟屏。"
+                            case .betterDisplayMissing:
+                                hint = "本机已被控制。可开启下方「内置虚拟屏」（无需 BetterDisplay），或安装 BetterDisplay 虚拟屏。"
+                            case .matched:
+                                break
+                            }
+                        }
+                    }
                 }
             } else {
                 installed = false
                 active = false
+                if self.builtInVirtualDisplay.isActive {
+                    let transientUnknown = trusted && incoming == nil && !hasRemoteWindow
+                    if transientUnknown && self.builtInIdleTicks < 10 {
+                        self.builtInIdleTicks += 1
+                    } else {
+                        self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+                        self.builtInIdleTicks = 0
+                        self.builtInAttemptedAt = -Double.infinity
+                    }
+                } else {
+                    self.builtInIdleTicks = 0
+                    self.builtInAttemptedAt = -Double.infinity
+                }
             }
 
+            let builtInSnap = self.builtInVirtualDisplay.snapshot
             let next = SyncRole.resolve(incoming: incoming,
                 outgoing: hasRemoteWindow || (status?.outbound ?? report?.outbound) == true,
                 pending: snapshot || status?.phase == "connecting" || status?.phase == "restoring",
@@ -276,11 +369,18 @@ final class TailSync: ObservableObject {
                 if self.detectedWindows != detectedNames { self.detectedWindows = detectedNames }
                 if self.readerOutdated != outdated { self.readerOutdated = outdated }
                 if self.unavailableHint != hint { self.unavailableHint = hint }
+                let builtInNow = builtInSnap != nil
+                if self.builtInVirtualActive != builtInNow { self.builtInVirtualActive = builtInNow }
                 self.standaloneTarget = resolvedTarget
                 if next.wire == "receive" && (self.role.wire != "receive" || resolvedTarget != previousTarget) {
                     self.standaloneSessionStamp = Date()
                 } else if next.wire != "receive" {
                     self.standaloneSessionStamp = nil
+                }
+                if builtInNow {
+                    if self.builtInSessionStamp == nil { self.builtInSessionStamp = Date() }
+                } else {
+                    self.builtInSessionStamp = nil
                 }
                 self.needsPermission = !trusted && (next == .send || next == .idle)
                 if !trusted {
@@ -385,21 +485,31 @@ final class TailSync: ObservableObject {
                 return
             }
             let authority: VirtualResize.Authority
-            if standalone {
+            let readerSession = reader.currentSession
+            let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
+            let standaloneInbound: (_ allowTransientUnknown: Bool) -> Bool = { allowTransientUnknown in
+                guard let readerSession,
+                      let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL),
+                      sample.valid(for: readerSession, at: Date().timeIntervalSince1970),
+                      sample.trusted else { return false }
+                if let controllers = sample.controllers { return controllers == 1 }
+                return allowTransientUnknown
+            }
+            if let snap = builtInVirtualDisplay.snapshot {
+                let stamp = builtInSessionStamp ?? Date()
+                authority = .builtInVirtual(
+                    manager: builtInVirtualDisplay,
+                    snapshot: snap,
+                    sessionStamp: stamp,
+                    guardDir: standalone ? nil : dir,
+                    isInbound: standalone ? standaloneInbound : { _ in VirtualResize.active(self.dir) }
+                )
+            } else if standalone {
                 guard let target = standaloneTarget, let stamp = standaloneSessionStamp else {
                     if selected == e.ID { write(phase:"end",request:e.Request) }
                     return
                 }
-                let readerSession = reader.currentSession
-                let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
-                authority = .standaloneVirtual(settings: target, sessionStamp: stamp) { allowTransientUnknown in
-                    guard let readerSession,
-                          let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL),
-                          sample.valid(for: readerSession, at: Date().timeIntervalSince1970),
-                          sample.trusted else { return false }
-                    if let controllers = sample.controllers { return controllers == 1 }
-                    return allowTransientUnknown
-                }
+                authority = .standaloneVirtual(settings: target, sessionStamp: stamp, isInbound: standaloneInbound)
             } else {
                 authority = .guardService
             }
@@ -481,6 +591,8 @@ struct SyncSettings: View {
             if sync.enabled {
                 permissionSection
             }
+
+            builtInVirtualCard
 
             starFlightCard
 
@@ -843,6 +955,42 @@ struct SyncSettings: View {
             }
             .panelCard(padding: 12, tint: .green)
         }
+    }
+
+    private var builtInVirtualCard: some View {
+        let tint: Color = sync.builtInVirtualActive ? .green : (sync.builtInVirtual ? .accentColor : .secondary)
+        return HStack(alignment: .center, spacing: 12) {
+            IconBadge(
+                systemName: "rectangle.on.rectangle",
+                color: tint,
+                size: 34,
+                iconSize: 15
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("内置虚拟屏")
+                        .font(.subheadline.weight(.medium))
+                    if sync.builtInVirtualActive {
+                        StatusPill(text: "运行中", color: .green, showDot: true)
+                    }
+                }
+                Text(
+                    sync.standalone
+                        ? "无需 BetterDisplay，被控时自动启用内置虚拟屏并原地热更新任意 HiDPI 分辨率，断开后自动恢复"
+                        : "被控接管后由内置虚拟屏原地热更新分辨率，避免 BetterDisplay 拆屏重建与画面断流闪烁"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Toggle("启用内置虚拟屏", isOn: $sync.builtInVirtual)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(.accentColor)
+        }
+        .panelCard(padding: 14, tint: sync.builtInVirtualActive ? .green : nil)
     }
 
     private var starFlightCard: some View {

@@ -124,11 +124,29 @@ precondition(StandaloneVirtualProbe.parseIdentifiers(identifiers, displayID: 3, 
 precondition(StandaloneVirtualProbe.parseIdentifiers(identifiers, displayID: 0, vendor: 2198, model: 34415) == nil)
 precondition(StandaloneVirtualProbe.parseIdentifiers(identifiers, displayID: 7, vendor: 2198, model: 99999) == nil)
 precondition(StandaloneVirtualProbe.parseIdentifiers("not json", displayID: 7, vendor: 2198, model: 34415) == nil)
-print("HiDPI selection, debounce and inbound session safeguards passed")
+precondition(BuiltInVirtualDisplay.isSupported)
+var book = BuiltInModeBook()
+precondition(book.allModes.first == wide)
+precondition(!book.include(wide, current: wide))
+precondition(!book.include(Viewport(900, 500), current: wide))
+precondition(!book.include(Viewport(3000, 1600), current: wide))
+precondition(book.include(Viewport(1796, 956), current: wide))
+precondition(!book.include(Viewport(1796, 956), current: wide))
+for w in 1300..<1330 {
+    _ = book.include(Viewport(w, 820), current: Viewport(1300, 820))
+    precondition(book.generated.count <= BuiltInModeBook.maxGenerated)
+    precondition(book.allModes.first == wide)
+    precondition(book.generated.contains(Viewport(1300, 820)))
+}
+book.reset()
+precondition(book.generated.isEmpty && book.allModes == BuiltInModeBook.baseModes)
+print("HiDPI selection, debounce, built-in virtual display and inbound session safeguards passed")
 """
 with tempfile.TemporaryDirectory() as tmp:
     script = Path(tmp) / "main.swift"
     script.write_text(tests)
+    bridge_obj = Path(tmp) / "VirtualDisplayBridge.o"
+    subprocess.run(["clang","-fobjc-arc","-target","arm64-apple-macosx14.0","-c",str(root/"VirtualDisplayBridge.m"),"-o",str(bridge_obj)],check=True)
     binary = Path(tmp) / "test"
-    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),str(root/"WindowSync.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),"-o",str(binary)],check=True)
+    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),str(root/"WindowSync.swift"),str(root/"BuiltInVirtualDisplay.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),str(bridge_obj),"-o",str(binary)],check=True)
     subprocess.run([str(binary),tmp],check=True)

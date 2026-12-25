@@ -335,6 +335,13 @@ enum VirtualResize {
             sessionStamp: Date,
             isInbound: (_ allowTransientUnknown: Bool) -> Bool
         )
+        case builtInVirtual(
+            manager: BuiltInVirtualDisplay,
+            snapshot: BuiltInVirtualDisplay.Snapshot,
+            sessionStamp: Date,
+            guardDir: URL?,
+            isInbound: (_ allowTransientUnknown: Bool) -> Bool
+        )
     }
 
     // Owned by the serial sync queue. Do not fight UU or BetterDisplay on heartbeats.
@@ -368,7 +375,9 @@ enum VirtualResize {
 
     static func apply(_ size: Viewport, in dir: URL, attempts: inout Attempts, authority: Authority = .guardService, resolved: (Viewport) -> Void, beforeChange: () -> Bool = { true }) -> String {
         let waiting = "等待单台设备通过 UU 连入，且虚拟屏已接管"
-        let settings: DisplaySettings
+        let settings: DisplaySettings?
+        let builtInManager: BuiltInVirtualDisplay?
+        let builtInSnapshot: BuiltInVirtualDisplay.Snapshot?
         let sessionStamp: Date
         let isPermitted: (_ allowTransientUnknown: Bool) -> Bool
         var lockFD: Int32 = -1
@@ -383,17 +392,52 @@ enum VirtualResize {
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return "正在切换显示器，稍后重试" }
             guard let stamp = try? dir.appendingPathComponent("session.json").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return waiting }
             settings = .local
+            builtInManager = nil
+            builtInSnapshot = nil
             sessionStamp = stamp
             isPermitted = { _ in active(dir) }
         case .standaloneVirtual(let target, let stamp, let isInbound):
             guard size.valid, isInbound(false) else { return waiting }
             settings = target
+            builtInManager = nil
+            builtInSnapshot = nil
             sessionStamp = stamp
             isPermitted = isInbound
+        case .builtInVirtual(let manager, let snapshot, let stamp, let guardDir, let isInbound):
+            guard size.valid else { return waiting }
+            if let guardDir {
+                guard active(guardDir) else { return waiting }
+                let fd = open(guardDir.appendingPathComponent("lock").path, O_RDWR | O_CLOEXEC)
+                guard fd >= 0 else { return waiting }
+                lockFD = fd
+                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return "正在切换显示器，稍后重试" }
+                guard active(guardDir) else { return waiting }
+            } else {
+                guard isInbound(false) else { return waiting }
+            }
+            settings = nil
+            builtInManager = manager
+            builtInSnapshot = snapshot
+            sessionStamp = stamp
+            isPermitted = guardDir != nil ? { _ in active(guardDir!) } : isInbound
         }
 
-        var id = CGMainDisplayID()
-        guard isPermitted(false), onlyVirtual(id, settings: settings), var previous = CGDisplayCopyDisplayMode(id) else { return waiting }
+        func displayValid(_ candidate: CGDirectDisplayID) -> Bool {
+            if let snap = builtInSnapshot {
+                guard candidate == snap.displayID, BuiltInVirtualDisplay.isBuiltIn(candidate) else { return false }
+                let online = BuiltInVirtualDisplay.onlineDisplays()
+                guard online.contains(candidate) else { return false }
+                if snap.requireSoleDisplay {
+                    return online.count == 1 && CGMainDisplayID() == candidate
+                }
+                return true
+            }
+            guard let settings else { return false }
+            return onlyVirtual(candidate, settings: settings)
+        }
+
+        var id = builtInSnapshot?.displayID ?? CGMainDisplayID()
+        guard isPermitted(false), displayValid(id), var previous = CGDisplayCopyDisplayMode(id) else { return waiting }
         func points(_ m: CGDisplayMode) -> Viewport { Viewport(m.width, m.height) }
         func hidpi(_ display: CGDirectDisplayID) -> [CGDisplayMode] {
             let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
@@ -405,55 +449,80 @@ enum VirtualResize {
         let fresh = attempts.allow(size, session: sessionStamp)
         var announced = false
         func begin() -> Bool {
-            guard isPermitted(false), onlyVirtual(id, settings: settings) else { return false }
+            guard isPermitted(false), displayValid(id) else { return false }
             if !announced {
                 guard beforeChange() else { return false }
                 announced = true
                 Thread.sleep(forTimeInterval:0.06)
             }
-            return isPermitted(false) && onlyVirtual(id, settings: settings)
+            return isPermitted(false) && displayValid(id)
         }
         let desired = size.desktop ?? size
         var skipReason: String? = nil
         var rebuilt = false
         if fresh, size.desktop != nil, !matches.contains(where:{ points($0) == desired }) {
-            guard attempts.canBuild(now:ProcessInfo.processInfo.systemUptime) else {
-                attempts.lastDeferred()
-                return "等待窗口尺寸稳定后再创建虚拟屏模式"
-            }
-            switch VirtualModes.prepareDetailed(desired,current:points(previous),dir:dir,settings:settings) {
-            case .skipped(let reason):
-                skipReason = reason
-            case .ready(let plan):
+            if let manager = builtInManager {
+                // Built-in CGVirtualDisplay updates its mode list in-place (~25ms) without
+                // changing displayID or interrupting UURemoteServer's ScreenCaptureKit stream.
                 guard begin() else { attempts.lastDeferred(); return waiting }
-                let applyState = plan.applyAsync()
-                // The transient WindowServer/UU fallback display must never receive mode writes.
-                // Poll at 50ms concurrently with the BetterDisplay CLI so we switch off its default
-                // 2560x1440 as soon as the rebuilt display appears, before UURemoteServer captures it.
-                var ready = 0
-                for _ in 0..<84 {
-                    Thread.sleep(forTimeInterval:0.05)
-                    guard isPermitted(true) else { return waiting }
-                    let candidate = CGMainDisplayID()
-                    guard onlyVirtual(candidate, settings: settings), let observed = CGDisplayCopyDisplayMode(candidate) else {
-                        ready = 0
-                        continue
+                if manager.ensureMode(desired, current: points(previous)) {
+                    var found = false
+                    for _ in 0..<60 {
+                        Thread.sleep(forTimeInterval: 0.025)
+                        guard isPermitted(true), displayValid(id) else { return waiting }
+                        let available = hidpi(id)
+                        if available.contains(where: { points($0) == desired }) {
+                            matches = available
+                            if let observed = CGDisplayCopyDisplayMode(id) { previous = observed }
+                            found = true
+                            break
+                        }
                     }
-                    let available = hidpi(candidate)
-                    guard available.contains(where:{ points($0) == desired }) else {
-                        ready = 0
-                        if applyState.failed { break }
-                        continue
+                    if !found {
+                        skipReason = "内置虚拟屏未能提供 \(desired.label) 2× HiDPI"
                     }
-                    ready = candidate == id ? ready+1 : 1
-                    id = candidate
-                    previous = observed
-                    matches = available
-                    if ready >= 2 { break }
+                } else {
+                    skipReason = "内置虚拟屏无法写入自定义模式"
                 }
-                guard ready >= 2 else { return "未确认新增模式，保留当前画面，不重复重建" }
-                plan.record()
-                rebuilt = true
+            } else if let settings {
+                guard attempts.canBuild(now:ProcessInfo.processInfo.systemUptime) else {
+                    attempts.lastDeferred()
+                    return "等待窗口尺寸稳定后再创建虚拟屏模式"
+                }
+                switch VirtualModes.prepareDetailed(desired,current:points(previous),dir:dir,settings:settings) {
+                case .skipped(let reason):
+                    skipReason = reason
+                case .ready(let plan):
+                    guard begin() else { attempts.lastDeferred(); return waiting }
+                    let applyState = plan.applyAsync()
+                    // The transient WindowServer/UU fallback display must never receive mode writes.
+                    // Poll at 50ms concurrently with the BetterDisplay CLI so we switch off its default
+                    // 2560x1440 as soon as the rebuilt display appears, before UURemoteServer captures it.
+                    var ready = 0
+                    for _ in 0..<84 {
+                        Thread.sleep(forTimeInterval:0.05)
+                        guard isPermitted(true) else { return waiting }
+                        let candidate = CGMainDisplayID()
+                        guard onlyVirtual(candidate, settings: settings), let observed = CGDisplayCopyDisplayMode(candidate) else {
+                            ready = 0
+                            continue
+                        }
+                        let available = hidpi(candidate)
+                        guard available.contains(where:{ points($0) == desired }) else {
+                            ready = 0
+                            if applyState.failed { break }
+                            continue
+                        }
+                        ready = candidate == id ? ready+1 : 1
+                        id = candidate
+                        previous = observed
+                        matches = available
+                        if ready >= 2 { break }
+                    }
+                    guard ready >= 2 else { return "未确认新增模式，保留当前画面，不重复重建" }
+                    plan.record()
+                    rebuilt = true
+                }
             }
         }
         guard let target = desired.best(in: matches.map(points), current: points(previous)),
@@ -477,7 +546,7 @@ enum VirtualResize {
         var confirmed = 0
         for _ in 0..<10 {
             Thread.sleep(forTimeInterval: 0.10)
-            guard isPermitted(true), onlyVirtual(id, settings: settings) else { return waiting }
+            guard isPermitted(true), displayValid(id) else { return waiting }
             if let after = CGDisplayCopyDisplayMode(id), points(after) == target && after.pixelWidth == mode.pixelWidth {
                 confirmed += 1
                 if confirmed == 2 {

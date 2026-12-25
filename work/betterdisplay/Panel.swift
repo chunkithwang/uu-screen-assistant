@@ -249,15 +249,19 @@ final class Model: ObservableObject {
             var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
             CGGetOnlineDisplayList(count, &ids, &count)
 
-            let entries: [(UInt32, UInt32, String, String)] = [
-                (1552, 44614, "Studio Display", "display"),
-                (1507, 10128, "U2790B", "rectangle.portrait"),
-                (DisplaySettings.local.virtualVendor, DisplaySettings.local.virtualModel, "UU 虚拟屏", "rectangle.on.rectangle")
+            let entries: [(String, String, (CGDirectDisplayID) -> Bool)] = [
+                ("Studio Display", "display", { CGDisplayVendorNumber($0) == 1552 && CGDisplayModelNumber($0) == 44614 }),
+                ("U2790B", "rectangle.portrait", { CGDisplayVendorNumber($0) == 1507 && CGDisplayModelNumber($0) == 10128 }),
+                ("UU 虚拟屏", "rectangle.on.rectangle", {
+                    BuiltInVirtualDisplay.isBuiltIn($0)
+                        || (CGDisplayVendorNumber($0) == DisplaySettings.local.virtualVendor
+                            && CGDisplayModelNumber($0) == DisplaySettings.local.virtualModel)
+                })
             ]
 
             let infos: [DisplayInfo] = entries.enumerated().map { index, entry in
-                let (vendor, modelNumber, name, icon) = entry
-                if let displayID = ids.first(where: { CGDisplayVendorNumber($0) == vendor && CGDisplayModelNumber($0) == modelNumber }) {
+                let (name, icon, matcher) = entry
+                if let displayID = ids.first(where: matcher) {
                     let isMain = CGDisplayIsMain(displayID) != 0
                     var resolutionText: String? = nil
                     var isHiDPI = false
@@ -290,8 +294,9 @@ final class Model: ObservableObject {
             let dogAlive = dog.0 == 0 && dog.1.contains("\"PID\"")
             let run = guardAlive && dogAlive
             let virtualOnline = ids.contains {
-                CGDisplayVendorNumber($0) == DisplaySettings.local.virtualVendor
-                    && CGDisplayModelNumber($0) == DisplaySettings.local.virtualModel
+                BuiltInVirtualDisplay.isBuiltIn($0)
+                    || (CGDisplayVendorNumber($0) == DisplaySettings.local.virtualVendor
+                        && CGDisplayModelNumber($0) == DisplaySettings.local.virtualModel)
             }
             let title = !guardAlive && !dogAlive ? "未启动"
                 : !run ? "需要处理"
@@ -1351,7 +1356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusCancellables = Set<AnyCancellable>()
 
     func applicationWillTerminate(_ notification: Notification) {
-        sync.finishReader()
+        sync.shutdown()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
