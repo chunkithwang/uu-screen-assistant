@@ -118,6 +118,12 @@ sample("active",2); precondition(!VirtualResize.active(dir))
 sample("active",1,7); precondition(!VirtualResize.active(dir))
 sample("active",1,0,false); precondition(!VirtualResize.active(dir))
 sample(); touch("paused"); precondition(!VirtualResize.active(dir))
+let identifiers = "{\\"UUID\\":\\"29D379A5-0473-4FAD-9609-2BC78B9E5B8B\\",\\"deviceType\\":\\"Display\\",\\"displayID\\":\\"3\\",\\"model\\":\\"44614\\",\\"name\\":\\"Studio Display\\",\\"tagID\\":\\"13\\",\\"vendor\\":\\"1552\\"},{\\"UUID\\":\\"UNKNOWN\\",\\"deviceType\\":\\"VirtualScreen\\",\\"displayID\\":\\"0\\",\\"model\\":\\"34415\\",\\"name\\":\\"Offline Virtual\\",\\"tagID\\":\\"35\\",\\"vendor\\":\\"2198\\"},{\\"UUID\\":\\"UNKNOWN\\",\\"deviceType\\":\\"VirtualScreen\\",\\"displayID\\":\\"7\\",\\"model\\":\\"34415\\",\\"name\\":\\"UU Remote Virtual\\",\\"tagID\\":\\"36\\",\\"vendor\\":\\"2198\\"}"
+precondition(StandaloneVirtualProbe.parseIdentifiers(identifiers, displayID: 7, vendor: 2198, model: 34415) == DisplaySettings(virtualTag: "36", virtualVendor: 2198, virtualModel: 34415))
+precondition(StandaloneVirtualProbe.parseIdentifiers(identifiers, displayID: 3, vendor: 1552, model: 44614) == nil)
+precondition(StandaloneVirtualProbe.parseIdentifiers(identifiers, displayID: 0, vendor: 2198, model: 34415) == nil)
+precondition(StandaloneVirtualProbe.parseIdentifiers(identifiers, displayID: 7, vendor: 2198, model: 99999) == nil)
+precondition(StandaloneVirtualProbe.parseIdentifiers("not json", displayID: 7, vendor: 2198, model: 34415) == nil)
 print("HiDPI selection, debounce and inbound session safeguards passed")
 """
 with tempfile.TemporaryDirectory() as tmp:

@@ -97,21 +97,28 @@ enum VirtualModes {
         return History(list:next+[size], generated:generated+[size])
     }
 
-    private static func command(_ operation: String, _ arg: String) -> String? {
+    private static let betterDisplayPath = "/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
+
+    private static func command(_ operation: String, _ arg: String, tag: String) -> String? {
+        runCLI([operation, "-type=VirtualScreen", "-tagID=" + tag, arg])
+    }
+
+    static func runCLI(_ arguments: [String], timeoutSeconds: TimeInterval = 3) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: betterDisplayPath) else { return nil }
         let p = Process(), out = Pipe()
-        p.executableURL = URL(fileURLWithPath:"/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay")
-        p.arguments = [operation,"-type=VirtualScreen","-tagID="+DisplaySettings.local.virtualTag,arg]
+        p.executableURL = URL(fileURLWithPath: betterDisplayPath)
+        p.arguments = arguments
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
         let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline:.now()+3, execute:timeout)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         timeout.cancel()
-        guard p.terminationStatus == 0, let result = String(data:data,encoding:.utf8),
+        guard p.terminationStatus == 0, let result = String(data: data, encoding: .utf8),
               !result.contains("Failed") else { return nil }
-        return result.trimmingCharacters(in:.whitespacesAndNewlines)
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     final class ApplyState {
@@ -134,7 +141,9 @@ enum VirtualModes {
     struct Plan {
         let next: History
         let file: URL
+        let settings: DisplaySettings
         func record() {
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let data = try? JSONEncoder().encode(next) {
                 try? data.write(to:file,options:.atomic)
             }
@@ -142,8 +151,9 @@ enum VirtualModes {
         func applyAsync() -> ApplyState {
             let state = ApplyState()
             let listArg = "-resolutionList=" + encode(next.list)
+            let tag = settings.virtualTag
             DispatchQueue.global(qos: .userInitiated).async {
-                let ok = command("set", listArg) != nil
+                let ok = command("set", listArg, tag: tag) != nil
                 state.finish(ok: ok)
             }
             return state
@@ -151,7 +161,7 @@ enum VirtualModes {
         func apply() {
             // The authoritative result is the newly enumerated CoreGraphics
             // mode, not a successful CLI return code.
-            guard command("set","-resolutionList="+encode(next.list)) != nil else { return }
+            guard command("set","-resolutionList="+encode(next.list), tag: settings.virtualTag) != nil else { return }
             record()
         }
     }
@@ -161,26 +171,26 @@ enum VirtualModes {
         case skipped(String)
     }
 
-    static func prepare(_ size: Viewport, current: Viewport, dir: URL) -> Plan? {
-        if case .ready(let plan) = prepareDetailed(size, current: current, dir: dir) { return plan }
+    static func prepare(_ size: Viewport, current: Viewport, dir: URL, settings: DisplaySettings = .local) -> Plan? {
+        if case .ready(let plan) = prepareDetailed(size, current: current, dir: dir, settings: settings) { return plan }
         return nil
     }
 
-    static func prepareDetailed(_ size: Viewport, current: Viewport, dir: URL) -> PrepareResult {
-        let config = DisplaySettings.local
+    static func prepareDetailed(_ size: Viewport, current: Viewport, dir: URL, settings: DisplaySettings = .local) -> PrepareResult {
+        let config = settings
         let file = dir.appendingPathComponent("virtual-modes-\(config.virtualTag).json")
         let history = (try? Data(contentsOf:file)).flatMap { try? JSONDecoder().decode(History.self,from:$0) }
-        guard command("get","-virtualScreenVendorNumber") == String(config.virtualVendor),
-              command("get","-virtualScreenModelNumber") == String(config.virtualModel) else {
+        guard command("get","-virtualScreenVendorNumber", tag: config.virtualTag) == String(config.virtualVendor),
+              command("get","-virtualScreenModelNumber", tag: config.virtualTag) == String(config.virtualModel) else {
             return .skipped("虚拟屏标识不匹配或 BetterDisplay 未响应")
         }
-        guard command("get","-useResolutionList") == "on" else {
+        guard command("get","-useResolutionList", tag: config.virtualTag) == "on" else {
             return .skipped("BetterDisplay 未开启自定义分辨率列表")
         }
-        guard command("get","-virtualScreenHiDPI") == "on" else {
+        guard command("get","-virtualScreenHiDPI", tag: config.virtualTag) == "on" else {
             return .skipped("BetterDisplay 未开启虚拟屏 HiDPI")
         }
-        guard let raw = command("get","-resolutionList"), let list = parse(raw) else {
+        guard let raw = command("get","-resolutionList", tag: config.virtualTag), let list = parse(raw) else {
             return .skipped("无法读取 BetterDisplay 分辨率列表")
         }
         guard list.contains(Viewport(2560, 1440)) else {
@@ -192,12 +202,94 @@ enum VirtualModes {
         guard let next = extending(list,with:size,current:current,history:history) else {
             return .skipped(list.count >= 64 ? "自定义列表已达 64 项上限" : "尺寸超出动态生成范围")
         }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let backup = dir.appendingPathComponent("virtual-modes-\(config.virtualTag)-original.txt")
         if !FileManager.default.fileExists(atPath:backup.path) {
             do { try Data(encode(list).utf8).write(to:backup,options:.withoutOverwriting) }
             catch { return .skipped("无法备份原始分辨率列表") }
         }
-        return .ready(Plan(next:next,file:file))
+        return .ready(Plan(next:next,file:file,settings:config))
+    }
+}
+
+// Identifies a BetterDisplay-managed VirtualScreen when no guard.py daemon is installed.
+// Only matches when that VirtualScreen is the sole online main display.
+struct StandaloneVirtualProbe {
+    enum Result: Equatable {
+        case matched(DisplaySettings)
+        case multipleDisplays
+        case notVirtual
+        case betterDisplayMissing
+    }
+
+    private struct Identifier: Decodable {
+        let deviceType: String?
+        let displayID: String?
+        let tagID: String?
+        let vendor: String?
+        let model: String?
+    }
+
+    private struct Cache {
+        let displayID: CGDirectDisplayID
+        let vendor: UInt32
+        let model: UInt32
+        let result: Result
+        let updatedAt: Double
+    }
+
+    private var cache: Cache?
+
+    static func parseIdentifiers(_ raw: String, displayID: CGDirectDisplayID, vendor: UInt32, model: UInt32) -> DisplaySettings? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count < 262_144 else { return nil }
+        let wrapped = trimmed.hasPrefix("[") ? trimmed : "[\(trimmed)]"
+        guard let data = wrapped.data(using: .utf8),
+              let items = try? JSONDecoder().decode([Identifier].self, from: data) else { return nil }
+        for item in items {
+            guard item.deviceType == "VirtualScreen",
+                  let tag = item.tagID, tag.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil,
+                  let itemDisplay = item.displayID.flatMap({ UInt32($0) }), itemDisplay != 0, itemDisplay == displayID,
+                  let itemVendor = item.vendor.flatMap({ UInt32($0) }), itemVendor == vendor,
+                  let itemModel = item.model.flatMap({ UInt32($0) }), itemModel == model else { continue }
+            return DisplaySettings(virtualTag: tag, virtualVendor: vendor, virtualModel: model)
+        }
+        return nil
+    }
+
+    mutating func detect(now: Double = ProcessInfo.processInfo.systemUptime) -> Result {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success else { return .notVirtual }
+        if count > 1 { return .multipleDisplays }
+        guard count == 1 else { return .notVirtual }
+        let mainID = CGMainDisplayID()
+        guard CGDisplayIsMain(mainID) != 0 else { return .notVirtual }
+        let vendor = CGDisplayVendorNumber(mainID)
+        let model = CGDisplayModelNumber(mainID)
+        if let cache, cache.displayID == mainID, cache.vendor == vendor, cache.model == model {
+            let ttl: Double = {
+                if case .matched = cache.result { return 30 }
+                return 5
+            }()
+            if (0..<ttl).contains(now - cache.updatedAt) {
+                return cache.result
+            }
+        }
+        let result: Result
+        if !FileManager.default.isExecutableFile(atPath: "/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay") {
+            result = .betterDisplayMissing
+        } else if let raw = VirtualModes.runCLI(["get", "-identifiers"]),
+                  let matched = Self.parseIdentifiers(raw, displayID: mainID, vendor: vendor, model: model) {
+            result = .matched(matched)
+        } else {
+            result = .notVirtual
+        }
+        cache = Cache(displayID: mainID, vendor: vendor, model: model, result: result, updatedAt: now)
+        return result
+    }
+
+    mutating func reset() {
+        cache = nil
     }
 }
 
@@ -230,10 +322,19 @@ enum VirtualResize {
         return status.permits(now: Date().timeIntervalSince1970)
     }
 
-    static func onlyVirtual(_ id: CGDirectDisplayID) -> Bool {
+    static func onlyVirtual(_ id: CGDirectDisplayID, settings: DisplaySettings = .local) -> Bool {
         var count: UInt32 = 0
         return CGGetOnlineDisplayList(0, nil, &count) == .success && count == 1
-            && CGDisplayIsMain(id) != 0 && CGDisplayVendorNumber(id) == DisplaySettings.local.virtualVendor && CGDisplayModelNumber(id) == DisplaySettings.local.virtualModel
+            && CGDisplayIsMain(id) != 0 && CGDisplayVendorNumber(id) == settings.virtualVendor && CGDisplayModelNumber(id) == settings.virtualModel
+    }
+
+    enum Authority {
+        case guardService
+        case standaloneVirtual(
+            settings: DisplaySettings,
+            sessionStamp: Date,
+            isInbound: (_ allowTransientUnknown: Bool) -> Bool
+        )
     }
 
     // Owned by the serial sync queue. Do not fight UU or BetterDisplay on heartbeats.
@@ -265,15 +366,34 @@ enum VirtualResize {
         return CGCompleteDisplayConfiguration(config, .forSession) == .success
     }
 
-    static func apply(_ size: Viewport, in dir: URL, attempts: inout Attempts, resolved: (Viewport) -> Void, beforeChange: () -> Bool = { true }) -> String {
+    static func apply(_ size: Viewport, in dir: URL, attempts: inout Attempts, authority: Authority = .guardService, resolved: (Viewport) -> Void, beforeChange: () -> Bool = { true }) -> String {
         let waiting = "等待单台设备通过 UU 连入，且虚拟屏已接管"
-        guard size.valid, active(dir) else { return waiting }
-        let fd = open(dir.appendingPathComponent("lock").path, O_RDWR | O_CLOEXEC)
-        guard fd >= 0 else { return waiting }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return "正在切换显示器，稍后重试" }
+        let settings: DisplaySettings
+        let sessionStamp: Date
+        let isPermitted: (_ allowTransientUnknown: Bool) -> Bool
+        var lockFD: Int32 = -1
+        defer { if lockFD >= 0 { close(lockFD) } }
+
+        switch authority {
+        case .guardService:
+            guard size.valid, active(dir) else { return waiting }
+            let fd = open(dir.appendingPathComponent("lock").path, O_RDWR | O_CLOEXEC)
+            guard fd >= 0 else { return waiting }
+            lockFD = fd
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return "正在切换显示器，稍后重试" }
+            guard let stamp = try? dir.appendingPathComponent("session.json").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return waiting }
+            settings = .local
+            sessionStamp = stamp
+            isPermitted = { _ in active(dir) }
+        case .standaloneVirtual(let target, let stamp, let isInbound):
+            guard size.valid, isInbound(false) else { return waiting }
+            settings = target
+            sessionStamp = stamp
+            isPermitted = isInbound
+        }
+
         var id = CGMainDisplayID()
-        guard active(dir), onlyVirtual(id), var previous = CGDisplayCopyDisplayMode(id) else { return waiting }
+        guard isPermitted(false), onlyVirtual(id, settings: settings), var previous = CGDisplayCopyDisplayMode(id) else { return waiting }
         func points(_ m: CGDisplayMode) -> Viewport { Viewport(m.width, m.height) }
         func hidpi(_ display: CGDirectDisplayID) -> [CGDisplayMode] {
             let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
@@ -281,17 +401,17 @@ enum VirtualResize {
             return modes.filter { $0.pixelWidth == 2 * $0.width && $0.pixelHeight == 2 * $0.height && $0.isUsableForDesktopGUI() }
         }
         var matches = hidpi(id)
-        guard !matches.isEmpty, let stamp = try? dir.appendingPathComponent("session.json").resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate else { return waiting }
-        let fresh = attempts.allow(size, session:stamp)
+        guard !matches.isEmpty else { return waiting }
+        let fresh = attempts.allow(size, session: sessionStamp)
         var announced = false
         func begin() -> Bool {
-            guard active(dir), onlyVirtual(id) else { return false }
+            guard isPermitted(false), onlyVirtual(id, settings: settings) else { return false }
             if !announced {
                 guard beforeChange() else { return false }
                 announced = true
                 Thread.sleep(forTimeInterval:0.06)
             }
-            return active(dir) && onlyVirtual(id)
+            return isPermitted(false) && onlyVirtual(id, settings: settings)
         }
         let desired = size.desktop ?? size
         var skipReason: String? = nil
@@ -301,7 +421,7 @@ enum VirtualResize {
                 attempts.lastDeferred()
                 return "等待窗口尺寸稳定后再创建虚拟屏模式"
             }
-            switch VirtualModes.prepareDetailed(desired,current:points(previous),dir:dir) {
+            switch VirtualModes.prepareDetailed(desired,current:points(previous),dir:dir,settings:settings) {
             case .skipped(let reason):
                 skipReason = reason
             case .ready(let plan):
@@ -313,9 +433,9 @@ enum VirtualResize {
                 var ready = 0
                 for _ in 0..<84 {
                     Thread.sleep(forTimeInterval:0.05)
-                    guard active(dir) else { return waiting }
+                    guard isPermitted(true) else { return waiting }
                     let candidate = CGMainDisplayID()
-                    guard onlyVirtual(candidate), let observed = CGDisplayCopyDisplayMode(candidate) else {
+                    guard onlyVirtual(candidate, settings: settings), let observed = CGDisplayCopyDisplayMode(candidate) else {
                         ready = 0
                         continue
                     }
@@ -357,7 +477,7 @@ enum VirtualResize {
         var confirmed = 0
         for _ in 0..<10 {
             Thread.sleep(forTimeInterval: 0.10)
-            guard active(dir), onlyVirtual(id) else { return waiting }
+            guard isPermitted(true), onlyVirtual(id, settings: settings) else { return waiting }
             if let after = CGDisplayCopyDisplayMode(id), points(after) == target && after.pixelWidth == mode.pixelWidth {
                 confirmed += 1
                 if confirmed == 2 {

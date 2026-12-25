@@ -26,6 +26,10 @@ final class TailSync: ObservableObject {
     private var serial: UInt64 = 0
     private var latestMode: UInt64?
     private var attempts = VirtualResize.Attempts()
+    private var standaloneProbe = StandaloneVirtualProbe()
+    private var standaloneTarget: DisplaySettings?
+    private var standaloneSessionStamp: Date?
+    @Published private(set) var unavailableHint = ""
     @Published var effect = UserDefaults.standard.object(forKey:"tail.effect") as? Bool ?? true {
         didSet {
             defaults.set(effect,forKey:"tail.effect")
@@ -147,6 +151,10 @@ final class TailSync: ObservableObject {
         readerOutdated = false
         detectedWindows = []
         needsPermission = false; role = .idle
+        standaloneTarget = nil
+        standaloneSessionStamp = nil
+        unavailableHint = ""
+        worker.async { self.standaloneProbe.reset() }
         if let child = process {
             DispatchQueue.main.asyncAfter(deadline: .now()+5) {
                 if child.isRunning { child.terminate() }
@@ -199,19 +207,22 @@ final class TailSync: ObservableObject {
         }
     }
     private func sample() {
-        guard enabled, !probing else { return }
+        guard enabled else { return }
+        let report = reader.read()
+        if readerMessage != reader.message { readerMessage = reader.message }
+        guard !probing else { return }
         probing = true
         let version = generation
         let paired = connected
         let targetName = selectedPeerName
-        let report = reader.read()
-        if readerMessage != reader.message { readerMessage = reader.message }
+        let previousTarget = standaloneTarget
         worker.async {
             let trusted = report?.trusted == true
             let now = ProcessInfo.processInfo.systemUptime
             let status = VirtualResize.direction(self.dir)
+            let incoming = status?.controllers ?? report?.controllers
             let snapshot = FileManager.default.fileExists(atPath:self.dir.appendingPathComponent("session.json").path)
-            let active = VirtualResize.active(self.dir)
+            let guardActive = VirtualResize.active(self.dir)
             let detectedNames = (trusted ? report?.windows : nil).map(UUViewerMatcher.uniqueNames(in:)) ?? []
             let outdated = trusted && report != nil && report?.windows == nil
             let resolution: UUViewerMatcher.Resolution = {
@@ -223,15 +234,54 @@ final class TailSync: ObservableObject {
                 return nil
             }()
             let hasRemoteWindow = viewport != nil || !detectedNames.isEmpty
-            let next = SyncRole.resolve(incoming: status?.controllers ?? report?.controllers,
+
+            let installed: Bool
+            let active: Bool
+            var resolvedTarget: DisplaySettings? = nil
+            var hint = ""
+            if !self.standalone {
+                installed = true
+                active = guardActive
+            } else if incoming == 1 && trusted {
+                switch self.standaloneProbe.detect(now: now) {
+                case .matched(let settings):
+                    installed = true
+                    active = true
+                    resolvedTarget = settings
+                case .multipleDisplays:
+                    installed = false
+                    active = false
+                    hint = "本机已被控制。检测到多块显示器在线；仅 BetterDisplay 虚拟屏单独在线时会自动同步分辨率，如需自动断开实体屏请安装显示器后台。"
+                case .notVirtual:
+                    installed = false
+                    active = false
+                    hint = "本机已被控制。当前主屏不是 BetterDisplay 虚拟屏；请切换到 BetterDisplay 虚拟屏，或安装并配置显示器后台。"
+                case .betterDisplayMissing:
+                    installed = false
+                    active = false
+                    hint = "本机已被控制。调整虚拟屏需要先安装 BetterDisplay 虚拟屏，或安装并配置显示器后台。"
+                }
+            } else {
+                installed = false
+                active = false
+            }
+
+            let next = SyncRole.resolve(incoming: incoming,
                 outgoing: hasRemoteWindow || (status?.outbound ?? report?.outbound) == true,
                 pending: snapshot || status?.phase == "connecting" || status?.phase == "restoring",
-                active: active, installed: !self.standalone)
+                active: active, installed: installed)
             DispatchQueue.main.async {
                 self.probing = false
                 guard version == self.generation, self.enabled else { return }
                 if self.detectedWindows != detectedNames { self.detectedWindows = detectedNames }
                 if self.readerOutdated != outdated { self.readerOutdated = outdated }
+                if self.unavailableHint != hint { self.unavailableHint = hint }
+                self.standaloneTarget = resolvedTarget
+                if next.wire == "receive" && (self.role.wire != "receive" || resolvedTarget != previousTarget) {
+                    self.standaloneSessionStamp = Date()
+                } else if next.wire != "receive" {
+                    self.standaloneSessionStamp = nil
+                }
                 self.needsPermission = !trusted && (next == .send || next == .idle)
                 if !trusted {
                     self.pendingViewport = nil
@@ -334,13 +384,32 @@ final class TailSync: ObservableObject {
                 if selected == e.ID { write(phase:"end",request:e.Request) }
                 return
             }
+            let authority: VirtualResize.Authority
+            if standalone {
+                guard let target = standaloneTarget, let stamp = standaloneSessionStamp else {
+                    if selected == e.ID { write(phase:"end",request:e.Request) }
+                    return
+                }
+                let readerSession = reader.currentSession
+                let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
+                authority = .standaloneVirtual(settings: target, sessionStamp: stamp) { allowTransientUnknown in
+                    guard let readerSession,
+                          let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL),
+                          sample.valid(for: readerSession, at: Date().timeIntervalSince1970),
+                          sample.trusted else { return false }
+                    if let controllers = sample.controllers { return controllers == 1 }
+                    return allowTransientUnknown
+                }
+            } else {
+                authority = .guardService
+            }
             lastResize = now
             let received = Date().formatted(date:.omitted, time:.standard)
             sampling = true
             let version = generation
             worker.async {
                 var measured: Viewport?
-                let result = VirtualResize.apply(size, in:self.dir, attempts:&self.attempts, resolved:{ measured = $0 }) {
+                let result = VirtualResize.apply(size, in:self.dir, attempts:&self.attempts, authority: authority, resolved:{ measured = $0 }) {
                     DispatchQueue.main.sync {
                         guard self.enabled, self.connected, self.generation == version,
                               self.role.wire == "receive", self.selected == e.ID else { return false }
@@ -672,7 +741,9 @@ struct SyncSettings: View {
 
                     Text(
                         sync.role == .unavailable
-                            ? "本机已被控制。调整虚拟屏需要先安装并配置显示器后台。"
+                            ? (sync.unavailableHint.isEmpty
+                                ? "本机已被控制。需要 BetterDisplay 虚拟屏单独在线，或安装并配置显示器后台。"
+                                : sync.unavailableHint)
                             : "松开鼠标后，仅调整被控端虚拟屏分辨率，保留控制端 UU 窗口的大小与位置。"
                     )
                     .font(.caption)
@@ -715,11 +786,13 @@ struct SyncSettings: View {
                 HStack(alignment: .top, spacing: 10) {
                     IconBadge(systemName: "macwindow", color: .orange, size: 34, iconSize: 15)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("控制端窗口读取")
+                        Text(sync.standalone ? "UU 窗口与连接读取" : "控制端窗口读取")
                             .font(.subheadline.weight(.semibold))
                         Text(
                             sync.readerMessage.isEmpty
-                                ? "仅控制其他电脑时需要。首次启用会安装独立读取器，之后主助手更新会保留它。"
+                                ? (sync.standalone
+                                    ? "控制其他电脑，或无后台被控时自动识别连接方向需要。首次启用会安装独立读取器，之后主助手更新会保留它。"
+                                    : "仅控制其他电脑时需要。首次启用会安装独立读取器，之后主助手更新会保留它。")
                                 : sync.readerMessage
                         )
                         .font(.caption)

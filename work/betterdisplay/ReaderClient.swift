@@ -87,6 +87,7 @@ final class ReaderClient {
     private var renewed = -Double.infinity
     private var launched = -Double.infinity
     private(set) var message = ""
+    var currentSession: UUID? { session }
     var configured: Bool { defaults.data(forKey:pinKey) != nil }
     var installed: Bool { FileManager.default.fileExists(atPath:app.path) }
     private var app: URL { dir.appendingPathComponent(ReaderFiles.appName) }

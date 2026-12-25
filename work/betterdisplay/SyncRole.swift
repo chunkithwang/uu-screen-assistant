@@ -16,7 +16,7 @@ enum SyncRole: String {
         case .receive: return "被控端 · 接收窗口尺寸"
         case .mixed: return "双向连接 · 优先接收尺寸"
         case .pending: return "切换中 · 暂停同步"
-        case .unavailable: return "被控端 · 需要显示器后台"
+        case .unavailable: return "被控端 · 虚拟屏未就绪"
         case .multiple: return "多台设备连入 · 暂停同步"
         }
     }
@@ -32,7 +32,7 @@ enum SyncRole: String {
     }
 }
 
-struct DisplaySettings: Decodable {
+struct DisplaySettings: Decodable, Equatable {
     let virtualTag: String
     let virtualVendor, virtualModel: UInt32
     static let local: Self = {
