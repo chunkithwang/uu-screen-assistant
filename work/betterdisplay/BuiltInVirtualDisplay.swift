@@ -82,7 +82,6 @@ final class BuiltInVirtualDisplay {
     enum Origin: Equatable {
         case headless
         case coexist(previousMain: CGDirectDisplayID)
-        case handedOffBetterDisplay(tagID: String, guardMode: Bool)
     }
 
     struct Snapshot: Equatable {
@@ -91,7 +90,7 @@ final class BuiltInVirtualDisplay {
         var requireSoleDisplay: Bool {
             switch origin {
             case .coexist: return false
-            case .headless, .handedOffBetterDisplay: return true
+            case .headless: return true
             }
         }
     }
@@ -239,90 +238,6 @@ final class BuiltInVirtualDisplay {
         return Snapshot(displayID: newID, origin: chosenOrigin)
     }
 
-    // Seamlessly hands off from a BetterDisplay VirtualScreen (sole online display) to our
-    // built-in CGVirtualDisplay so all subsequent resolution changes happen in-place (~25ms)
-    // without BetterDisplay tearing down the virtual screen or breaking UURemoteServer's stream.
-    @discardableResult
-    func activateHandoff(from settings: DisplaySettings, guardDir: URL?) -> Snapshot? {
-        if let existing = snapshot {
-            if Self.onlineDisplays().contains(existing.displayID) { return existing }
-            deactivate(forceImmediate: true)
-        }
-        guard Self.isSupported else { return nil }
-
-        var lockFD: Int32 = -1
-        defer { if lockFD >= 0 { close(lockFD) } }
-        if let guardDir {
-            guard VirtualResize.active(guardDir) else { return nil }
-            let fd = open(guardDir.appendingPathComponent("lock").path, O_RDWR | O_CLOEXEC)
-            guard fd >= 0 else { return nil }
-            lockFD = fd
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return nil }
-            guard VirtualResize.active(guardDir) else { return nil }
-        }
-
-        let mainID = CGMainDisplayID()
-        guard VirtualResize.onlyVirtual(mainID, settings: settings) else { return nil }
-        let currentViewport: Viewport? = CGDisplayCopyDisplayMode(mainID).map { Viewport($0.width, $0.height) }
-
-        guard let created = createDisplay(initialExtra: currentViewport) else { return nil }
-        let (newHandle, newID, book) = created
-
-        var onlineReady = false
-        for _ in 0..<40 {
-            if Self.onlineDisplays().contains(newID), !Self.hidpiModes(for: newID).isEmpty {
-                onlineReady = true
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        guard onlineReady else {
-            UUVirtualDisplayDestroy(newHandle)
-            return nil
-        }
-
-        // Match the current resolution before taking over main display to keep the handoff calm.
-        if let currentViewport, book.allModes.contains(currentViewport) {
-            _ = Self.applyMode(newID, size: currentViewport)
-        }
-        _ = Self.setMainDisplay(newID)
-        for _ in 0..<20 {
-            if CGMainDisplayID() == newID { break }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-
-        // Disconnect the BetterDisplay virtual screen so our built-in virtual screen is the sole display.
-        guard VirtualModes.runCLI(["set", "-type=VirtualScreen", "-tagID=" + settings.virtualTag, "-connected=off"], timeoutSeconds: 5) != nil else {
-            UUVirtualDisplayDestroy(newHandle)
-            return nil
-        }
-
-        var soleReady = false
-        for _ in 0..<40 {
-            let online = Self.onlineDisplays()
-            if online.count == 1 && online[0] == newID && CGMainDisplayID() == newID {
-                soleReady = true
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        guard soleReady else {
-            _ = VirtualModes.runCLI(["set", "-type=VirtualScreen", "-tagID=" + settings.virtualTag, "-connected=on"], timeoutSeconds: 5)
-            Thread.sleep(forTimeInterval: 0.5)
-            UUVirtualDisplayDestroy(newHandle)
-            return nil
-        }
-
-        let chosenOrigin = Origin.handedOffBetterDisplay(tagID: settings.virtualTag, guardMode: guardDir != nil)
-        lock.lock()
-        handle = newHandle
-        activeID = newID
-        origin = chosenOrigin
-        modeBook = book
-        lock.unlock()
-        return Snapshot(displayID: newID, origin: chosenOrigin)
-    }
-
     private func createDisplay(initialExtra: Viewport?) -> (UnsafeMutableRawPointer, CGDirectDisplayID, BuiltInModeBook)? {
         var book = BuiltInModeBook()
         if let initialExtra { _ = book.include(initialExtra, current: nil) }
@@ -357,10 +272,7 @@ final class BuiltInVirtualDisplay {
 
     // MARK: - Safe Teardown / Handback
 
-    // Releases the built-in virtual display cleanly:
-    // - If guard.py is currently restoring physical displays and none have come online yet,
-    //   wait until a physical display is back (unless forceImmediate is true, in which case
-    //   we hand back to BetterDisplay's VirtualScreen first so the system is never left headless).
+    // Releases the built-in virtual display cleanly and restores the previous main display if needed.
     func deactivate(forceImmediate: Bool = false) {
         lock.lock()
         guard let h = handle else {
@@ -381,33 +293,6 @@ final class BuiltInVirtualDisplay {
                 _ = Self.setMainDisplay(previousMain)
                 for _ in 0..<16 {
                     if CGMainDisplayID() == previousMain { break }
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            }
-
-        case .handedOffBetterDisplay(let tagID, let guardMode):
-            let online = Self.onlineDisplays()
-            let othersOnline = online.filter { $0 != id && !Self.isHeadlessPlaceholder($0) }
-            if !othersOnline.isEmpty {
-                // Physical display(s) or BetterDisplay's screen are already online.
-                if CGMainDisplayID() == id, let fallback = othersOnline.first {
-                    _ = Self.setMainDisplay(fallback)
-                    Thread.sleep(forTimeInterval: 0.1)
-                }
-            } else if guardMode && !forceImmediate {
-                // guard.py is still restoring physical displays; keep our virtual display alive
-                // until a physical display comes online so guard.py never sees a 0-display gap.
-                return
-            } else {
-                // Hand back to BetterDisplay's VirtualScreen before destroying ours.
-                _ = VirtualModes.runCLI(["set", "-type=VirtualScreen", "-tagID=" + tagID, "-connected=on"], timeoutSeconds: 5)
-                for _ in 0..<40 {
-                    let nowOnline = Self.onlineDisplays().filter { $0 != id && !Self.isHeadlessPlaceholder($0) }
-                    if let bd = nowOnline.first {
-                        _ = Self.setMainDisplay(bd)
-                        Thread.sleep(forTimeInterval: 0.15)
-                        break
-                    }
                     Thread.sleep(forTimeInterval: 0.05)
                 }
             }

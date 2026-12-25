@@ -35,6 +35,7 @@ final class TailSync: ObservableObject {
     private var builtInSessionStamp: Date?
     @Published private(set) var unavailableHint = ""
     @Published private(set) var builtInVirtualActive = false
+    @Published private(set) var hasBetterDisplay = VirtualModes.isBetterDisplayInstalled
     @Published var builtInVirtual = UserDefaults.standard.object(forKey: "tail.builtInVirtual") as? Bool ?? true {
         didSet {
             defaults.set(builtInVirtual, forKey: "tail.builtInVirtual")
@@ -269,82 +270,71 @@ final class TailSync: ObservableObject {
 
             let installed: Bool
             let active: Bool
+            let betterDisplayInstalled = VirtualModes.isBetterDisplayInstalled
             var resolvedTarget: DisplaySettings? = nil
             var hint = ""
             if !self.standalone {
+                // Guard daemon + BetterDisplay manages virtual & physical displays.
                 installed = true
                 active = guardActive
-                if guardActive && useBuiltIn && BuiltInVirtualDisplay.isSupported {
-                    if let snap = self.builtInVirtualDisplay.snapshot,
-                       BuiltInVirtualDisplay.onlineDisplays().contains(snap.displayID) {
-                        // Already running on built-in CGVirtualDisplay.
-                    } else if now - self.builtInAttemptedAt >= 5 {
-                        self.builtInAttemptedAt = now
-                        _ = self.builtInVirtualDisplay.activateHandoff(from: .local, guardDir: self.dir)
-                    }
-                } else {
-                    if self.builtInVirtualDisplay.isActive {
-                        self.builtInVirtualDisplay.deactivate(forceImmediate: !snapshot)
-                    }
-                    if !snapshot {
-                        self.builtInAttemptedAt = -Double.infinity
-                    }
+                if self.builtInVirtualDisplay.isActive {
+                    self.builtInVirtualDisplay.deactivate(forceImmediate: true)
                 }
+                self.builtInAttemptedAt = -Double.infinity
+                self.builtInIdleTicks = 0
             } else if incoming == 1 && trusted {
                 self.builtInIdleTicks = 0
-                if useBuiltIn,
-                   let snap = self.builtInVirtualDisplay.snapshot,
-                   BuiltInVirtualDisplay.onlineDisplays().contains(snap.displayID) {
-                    installed = true
-                    active = true
-                } else {
-                    let probeResult = self.standaloneProbe.detect(now: now)
-                    switch probeResult {
+                if betterDisplayInstalled {
+                    // BetterDisplay is installed: always use BetterDisplay, never hijack or create CGVirtualDisplay.
+                    if self.builtInVirtualDisplay.isActive {
+                        self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+                    }
+                    self.builtInAttemptedAt = -Double.infinity
+                    switch self.standaloneProbe.detect(now: now) {
                     case .matched(let settings):
-                        if useBuiltIn && BuiltInVirtualDisplay.isSupported && now - self.builtInAttemptedAt >= 5 {
-                            self.builtInAttemptedAt = now
-                            _ = self.builtInVirtualDisplay.activateHandoff(from: settings, guardDir: nil)
-                        }
-                        if self.builtInVirtualDisplay.snapshot == nil {
-                            resolvedTarget = settings
-                        }
                         installed = true
                         active = true
-                    case .multipleDisplays, .notVirtual, .betterDisplayMissing:
-                        if useBuiltIn && BuiltInVirtualDisplay.isSupported {
-                            if self.builtInVirtualDisplay.snapshot == nil && now - self.builtInAttemptedAt >= 5 {
-                                self.builtInAttemptedAt = now
-                                _ = self.builtInVirtualDisplay.activateStandalone(allowPhysicalCoexist: true)
-                            }
-                            if self.builtInVirtualDisplay.snapshot != nil {
-                                installed = true
-                                active = true
-                            } else {
-                                installed = false
-                                active = false
-                                hint = "本机已被控制，但无法创建内置虚拟屏。请检查系统显示状态，或改用 BetterDisplay 虚拟屏。"
-                            }
+                        resolvedTarget = settings
+                    case .multipleDisplays:
+                        installed = false
+                        active = false
+                        hint = "本机已被控制。检测到多块显示器在线；仅 BetterDisplay 虚拟屏单独在线时会自动同步分辨率，如需自动断开实体屏请安装显示器后台。"
+                    case .notVirtual, .betterDisplayMissing:
+                        installed = false
+                        active = false
+                        hint = "本机已被控制。当前主屏不是 BetterDisplay 虚拟屏；请切换到 BetterDisplay 虚拟屏，或安装并配置显示器后台。"
+                    }
+                } else {
+                    // No BetterDisplay installed: use built-in CGVirtualDisplay.
+                    if useBuiltIn,
+                       let snap = self.builtInVirtualDisplay.snapshot,
+                       BuiltInVirtualDisplay.onlineDisplays().contains(snap.displayID) {
+                        installed = true
+                        active = true
+                    } else if useBuiltIn && BuiltInVirtualDisplay.isSupported {
+                        if self.builtInVirtualDisplay.snapshot == nil && now - self.builtInAttemptedAt >= 15 {
+                            self.builtInAttemptedAt = now
+                            _ = self.builtInVirtualDisplay.activateStandalone(allowPhysicalCoexist: true)
+                        }
+                        if self.builtInVirtualDisplay.snapshot != nil {
+                            installed = true
+                            active = true
                         } else {
                             installed = false
                             active = false
-                            switch probeResult {
-                            case .multipleDisplays:
-                                hint = "本机已被控制。检测到多块显示器在线；可开启下方「内置虚拟屏」，或仅保留 BetterDisplay 虚拟屏在线。"
-                            case .notVirtual:
-                                hint = "本机已被控制。当前主屏不是虚拟屏；可开启下方「内置虚拟屏」，或切换到 BetterDisplay 虚拟屏。"
-                            case .betterDisplayMissing:
-                                hint = "本机已被控制。可开启下方「内置虚拟屏」（无需 BetterDisplay），或安装 BetterDisplay 虚拟屏。"
-                            case .matched:
-                                break
-                            }
+                            hint = "本机已被控制，但无法创建内置虚拟屏。请检查系统显示状态，或安装 BetterDisplay 虚拟屏。"
                         }
+                    } else {
+                        installed = false
+                        active = false
+                        hint = "本机已被控制。当前未安装 BetterDisplay，可开启下方「内置虚拟屏」自动同步分辨率。"
                     }
                 }
             } else {
                 installed = false
                 active = false
                 if self.builtInVirtualDisplay.isActive {
-                    let transientUnknown = trusted && incoming == nil && !hasRemoteWindow
+                    let transientUnknown = trusted && incoming == nil && !hasRemoteWindow && !betterDisplayInstalled
                     if transientUnknown && self.builtInIdleTicks < 10 {
                         self.builtInIdleTicks += 1
                     } else {
@@ -369,6 +359,7 @@ final class TailSync: ObservableObject {
                 if self.detectedWindows != detectedNames { self.detectedWindows = detectedNames }
                 if self.readerOutdated != outdated { self.readerOutdated = outdated }
                 if self.unavailableHint != hint { self.unavailableHint = hint }
+                if self.hasBetterDisplay != betterDisplayInstalled { self.hasBetterDisplay = betterDisplayInstalled }
                 let builtInNow = builtInSnap != nil
                 if self.builtInVirtualActive != builtInNow { self.builtInVirtualActive = builtInNow }
                 self.standaloneTarget = resolvedTarget
@@ -592,7 +583,9 @@ struct SyncSettings: View {
                 permissionSection
             }
 
-            builtInVirtualCard
+            if sync.standalone && !sync.hasBetterDisplay {
+                builtInVirtualCard
+            }
 
             starFlightCard
 
@@ -974,14 +967,10 @@ struct SyncSettings: View {
                         StatusPill(text: "运行中", color: .green, showDot: true)
                     }
                 }
-                Text(
-                    sync.standalone
-                        ? "无需 BetterDisplay，被控时自动启用内置虚拟屏并原地热更新任意 HiDPI 分辨率，断开后自动恢复"
-                        : "被控接管后由内置虚拟屏原地热更新分辨率，避免 BetterDisplay 拆屏重建与画面断流闪烁"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text("未安装 BetterDisplay 时，被控端自动启用内置虚拟屏并原地热更新任意 HiDPI 分辨率，断开后自动恢复")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             Toggle("启用内置虚拟屏", isOn: $sync.builtInVirtual)

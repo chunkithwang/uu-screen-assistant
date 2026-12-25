@@ -98,6 +98,9 @@ enum VirtualModes {
     }
 
     private static let betterDisplayPath = "/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
+    static var isBetterDisplayInstalled: Bool {
+        FileManager.default.isExecutableFile(atPath: betterDisplayPath)
+    }
 
     private static func command(_ operation: String, _ arg: String, tag: String) -> String? {
         runCLI([operation, "-type=VirtualScreen", "-tagID=" + tag, arg])
