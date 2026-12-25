@@ -84,8 +84,10 @@ enum VirtualModes {
         guard size.valid, list.contains(base), !list.contains(size),
               size.width >= 1024, size.height >= 640, size.width <= 2560, size.height <= 1600 else { return nil }
         var next = list
-        // If the list was edited externally, treat every entry as user owned.
-        var generated = history?.list == list ? history?.generated ?? [] : []
+        // Preserve auto-generated tracking even if BetterDisplay reorders the resolution list;
+        // if entries were manually added or removed, treat every entry as user owned.
+        let sameEntries = history.map { $0.list.count == list.count && Set($0.list) == Set(list) } ?? false
+        var generated = sameEntries ? history?.generated ?? [] : []
         if generated.count >= 16 {
             guard let old = generated.first(where: { $0 != current && $0 != base && next.contains($0) }) else { return nil }
             next.removeAll { $0 == old }
@@ -125,21 +127,48 @@ enum VirtualModes {
         }
     }
 
+    enum PrepareResult {
+        case ready(Plan)
+        case skipped(String)
+    }
+
     static func prepare(_ size: Viewport, current: Viewport, dir: URL) -> Plan? {
+        if case .ready(let plan) = prepareDetailed(size, current: current, dir: dir) { return plan }
+        return nil
+    }
+
+    static func prepareDetailed(_ size: Viewport, current: Viewport, dir: URL) -> PrepareResult {
         let config = DisplaySettings.local
         let file = dir.appendingPathComponent("virtual-modes-\(config.virtualTag).json")
         let history = (try? Data(contentsOf:file)).flatMap { try? JSONDecoder().decode(History.self,from:$0) }
         guard command("get","-virtualScreenVendorNumber") == String(config.virtualVendor),
-              command("get","-virtualScreenModelNumber") == String(config.virtualModel),
-              command("get","-useResolutionList") == "on", command("get","-virtualScreenHiDPI") == "on",
-              let raw = command("get","-resolutionList"), let list = parse(raw),
-              let next = extending(list,with:size,current:current,history:history) else { return nil }
+              command("get","-virtualScreenModelNumber") == String(config.virtualModel) else {
+            return .skipped("虚拟屏标识不匹配或 BetterDisplay 未响应")
+        }
+        guard command("get","-useResolutionList") == "on" else {
+            return .skipped("BetterDisplay 未开启自定义分辨率列表")
+        }
+        guard command("get","-virtualScreenHiDPI") == "on" else {
+            return .skipped("BetterDisplay 未开启虚拟屏 HiDPI")
+        }
+        guard let raw = command("get","-resolutionList"), let list = parse(raw) else {
+            return .skipped("无法读取 BetterDisplay 分辨率列表")
+        }
+        guard list.contains(Viewport(2560, 1440)) else {
+            return .skipped("自定义列表中缺少 2560 × 1440")
+        }
+        if list.contains(size) {
+            return .skipped("列表已有 \(size.label) 但系统未提供 2× HiDPI")
+        }
+        guard let next = extending(list,with:size,current:current,history:history) else {
+            return .skipped(list.count >= 64 ? "自定义列表已达 64 项上限" : "尺寸超出动态生成范围")
+        }
         let backup = dir.appendingPathComponent("virtual-modes-\(config.virtualTag)-original.txt")
         if !FileManager.default.fileExists(atPath:backup.path) {
             do { try Data(encode(list).utf8).write(to:backup,options:.withoutOverwriting) }
-            catch { return nil }
+            catch { return .skipped("无法备份原始分辨率列表") }
         }
-        return Plan(next:next,file:file)
+        return .ready(Plan(next:next,file:file))
     }
 }
 
@@ -224,17 +253,21 @@ enum VirtualResize {
             return active(dir) && onlyVirtual(id)
         }
         let desired = size.desktop ?? size
+        var skipReason: String? = nil
         if fresh, size.desktop != nil, !matches.contains(where:{ points($0) == desired }) {
             guard attempts.canBuild(now:ProcessInfo.processInfo.systemUptime) else {
                 attempts.lastDeferred()
                 return "等待窗口尺寸稳定后再创建虚拟屏模式"
             }
-            if let plan = VirtualModes.prepare(desired,current:points(previous),dir:dir) {
+            switch VirtualModes.prepareDetailed(desired,current:points(previous),dir:dir) {
+            case .skipped(let reason):
+                skipReason = reason
+            case .ready(let plan):
                 guard begin() else { attempts.lastDeferred(); return waiting }
                 plan.apply()
                 // The transient UU fallback display must never receive mode writes.
                 var ready = 0
-                for _ in 0..<28 {
+                for _ in 0..<42 {
                     Thread.sleep(forTimeInterval:0.1)
                     guard active(dir) else { return waiting }
                     let candidate = CGMainDisplayID()
@@ -257,12 +290,15 @@ enum VirtualResize {
               let mode = matches.filter({ points($0) == target }).min(by: { abs($0.refreshRate - 60) < abs($1.refreshRate - 60) }) else {
             return "没有可用的 HiDPI 模式"
         }
-        let label = "窗口 \(size.label) → 虚拟屏 \(target.label) HiDPI" + (target == size ? "（精确）" : "（近似）")
+        let reasonSuffix = (target != desired && skipReason != nil) ? " · \(skipReason!)" : ""
+        let label = "窗口 \(size.label) → 虚拟屏 \(target.label) HiDPI" + (target == size ? "（精确）" : "（近似）") + reasonSuffix
         if points(previous) == target && previous.pixelWidth == mode.pixelWidth {
             resolved(target)
             return label
         }
-        if !fresh {
+        // On periodic heartbeats, don't rebuild virtual screen modes, but do switch
+        // if an exact matching HiDPI mode is already available (e.g. finished rebuilding slightly late).
+        if !fresh && target != desired {
             resolved(points(previous))
             return "窗口 \(size.label) · 保留虚拟屏 \(points(previous).label)，等待窗口尺寸变化"
         }

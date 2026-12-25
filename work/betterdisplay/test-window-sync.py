@@ -60,6 +60,10 @@ for w in 1300...1350 {
 }
 let custom = history.list + [Viewport(1800,988)]
 precondition(VirtualModes.extending(custom,with:screen,current:hd,history:history)?.list == custom+[screen])
+// Reordered list by BetterDisplay still preserves generated rotation
+let reordered = Array(history.list.reversed())
+let rotated = VirtualModes.extending(reordered,with:Viewport(1212,794),current:Viewport(1300,820),history:history)!
+precondition(rotated.generated.count == 16 && rotated.list.contains(Viewport(1212,794)) && rotated.list.count == reordered.count)
 let stamp = Date()
 var attempts = VirtualResize.Attempts()
 precondition(attempts.allow(viewport,session:stamp))

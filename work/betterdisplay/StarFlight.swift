@@ -240,7 +240,7 @@ final class FlightOverlay {
     private func step(_ size: Viewport) {
         guard let panel else { return }
         let now = CACurrentMediaTime()
-        let deadline = ending ?? (began + 5.0)
+        let deadline = ending ?? (began + 6.0)
         if now >= deadline { cancel(); return }
         if now - lastCheck > 0.06 {
             if let (id, rect) = region(for: size, preferWindowID: target), id == target {
@@ -252,16 +252,18 @@ final class FlightOverlay {
             }
             lastCheck = now
         }
-        let fadeIn = min(1.0, (now - began) / 0.09)
-        let fadeOut = min(1.0, (deadline - now) / 0.22)
+        let fadeIn = min(1.0, (now - began) / 0.10)
+        let fadeOut = min(1.0, (deadline - now) / 0.35)
         let alpha = max(0.0, min(fadeIn, fadeOut))
-        if alpha <= 0 && now > began + 0.09 { cancel() } else { panel.alphaValue = alpha }
+        if alpha <= 0 && now > began + 0.10 { cancel() } else { panel.alphaValue = alpha }
     }
 
     func finish() {
         guard showing else { return }
         let now = CACurrentMediaTime()
-        let targetEnd = max(began + 0.65, now + 0.24)
+        // Wait briefly after CoreGraphics confirms the mode so UURemoteServer can
+        // re-capture, transmit an IDR frame, and let the viewer refit without black bars.
+        let targetEnd = max(began + 1.35, now + 1.15)
         if let existing = ending {
             ending = min(existing, targetEnd)
         } else {
