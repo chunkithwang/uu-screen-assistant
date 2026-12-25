@@ -83,7 +83,20 @@ final class ReaderClient {
     private let dir = ReaderFiles.directory
     private let pinKey = "reader.installedIdentity.v1"
     private let defaults = UserDefaults.standard
-    private var session: UUID?
+    private let sessionLock = NSLock()
+    private var _session: UUID?
+    private var session: UUID? {
+        get {
+            sessionLock.lock()
+            defer { sessionLock.unlock() }
+            return _session
+        }
+        set {
+            sessionLock.lock()
+            _session = newValue
+            sessionLock.unlock()
+        }
+    }
     private var renewed = -Double.infinity
     private var launched = -Double.infinity
     private(set) var message = ""

@@ -60,6 +60,16 @@ struct BuiltInModeBook: Equatable {
         return true
     }
 
+    // Commits the new mode only if `apply` succeeds, preventing book/display desync on failure.
+    mutating func includeIfApplied(_ size: Viewport, current: Viewport?, apply: ([Viewport]) -> Bool) -> Bool {
+        if allModes.contains(size) { return true }
+        var candidate = self
+        guard candidate.include(size, current: current) else { return false }
+        guard apply(candidate.allModes) else { return false }
+        self = candidate
+        return true
+    }
+
     mutating func reset() {
         generated = []
     }
@@ -79,9 +89,16 @@ final class BuiltInVirtualDisplay {
     static let headlessPlaceholderVendor: UInt32 = 0x756e6b6e
     static let headlessPlaceholderModel: UInt32 = 0x76697274
 
+    struct DisplayPlacement: Equatable {
+        let displayID: CGDirectDisplayID
+        let x: Int32
+        let y: Int32
+        let width: Int32
+    }
+
     enum Origin: Equatable {
         case headless
-        case coexist(previousMain: CGDirectDisplayID)
+        case coexist(previousMain: CGDirectDisplayID, savedLayout: [DisplayPlacement])
     }
 
     struct Snapshot: Equatable {
@@ -115,23 +132,69 @@ final class BuiltInVirtualDisplay {
         return Array(ids.prefix(Int(count)))
     }
 
-    private let lock = NSLock()
+    // Pure geometry helper: restores original relative origins around `previousMain` at (0, 0),
+    // placing any newly attached display or the outgoing virtual display cleanly to the right.
+    static func computeRestoredOrigins(
+        online: [CGDirectDisplayID],
+        previousMain: CGDirectDisplayID,
+        savedLayout: [DisplayPlacement],
+        widths: [CGDirectDisplayID: Int32]
+    ) -> [(CGDirectDisplayID, Int32, Int32)] {
+        guard online.contains(previousMain) else { return [] }
+        let savedByID = Dictionary(uniqueKeysWithValues: savedLayout.map { ($0.displayID, $0) })
+        let anchorX = savedByID[previousMain]?.x ?? 0
+        let anchorY = savedByID[previousMain]?.y ?? 0
+
+        var result: [(CGDirectDisplayID, Int32, Int32)] = [(previousMain, 0, 0)]
+        var rightEdge = max(1, widths[previousMain] ?? savedByID[previousMain]?.width ?? 1920)
+
+        for id in online where id != previousMain {
+            if let saved = savedByID[id] {
+                let rx = saved.x - anchorX
+                let ry = saved.y - anchorY
+                result.append((id, rx, ry))
+                let w = max(1, widths[id] ?? saved.width)
+                rightEdge = max(rightEdge, rx + w)
+            }
+        }
+        for id in online where id != previousMain && savedByID[id] == nil {
+            result.append((id, rightEdge, 0))
+            rightEdge += max(1, widths[id] ?? 1920)
+        }
+        return result
+    }
+
+    // Serializes all handle creation, mode updates, and teardown so handle is never freed while in use.
+    private let lifecycleQueue = DispatchQueue(label: "local.uudisplay.builtin.lifecycle", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var closed = false
     private var handle: UnsafeMutableRawPointer?
     private var activeID: CGDirectDisplayID = 0
     private var origin: Origin?
     private var modeBook = BuiltInModeBook()
 
     var snapshot: Snapshot? {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         guard handle != nil, activeID != 0, let origin else { return nil }
         return Snapshot(displayID: activeID, origin: origin)
     }
 
     var isActive: Bool { snapshot != nil }
 
+    private var isClosed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return closed
+    }
+
     deinit {
-        deactivate(forceImmediate: true)
+        if let h = handle {
+            handle = nil
+            activeID = 0
+            origin = nil
+            UUVirtualDisplayDestroy(h)
+        }
     }
 
     // MARK: - CoreGraphics Helpers
@@ -144,36 +207,71 @@ final class BuiltInVirtualDisplay {
         }
     }
 
-    private static func setMainDisplay(_ target: CGDirectDisplayID) -> Bool {
+    private static func captureLayout(for displays: [CGDirectDisplayID]) -> [DisplayPlacement] {
+        displays.map { id in
+            let b = CGDisplayBounds(id)
+            return DisplayPlacement(
+                displayID: id,
+                x: Int32(b.origin.x.rounded()),
+                y: Int32(b.origin.y.rounded()),
+                width: Int32(max(1, b.width.rounded()))
+            )
+        }
+    }
+
+    private static func promoteVirtualDisplay(_ target: CGDirectDisplayID, savedLayout: [DisplayPlacement]) -> Bool {
         let online = onlineDisplays()
         guard online.contains(target) else { return false }
         if CGMainDisplayID() == target { return true }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
-        let targetBounds = CGDisplayBounds(target)
-        let targetWidth = Int32(max(1, targetBounds.width.rounded()))
+        let targetWidth = Int32(max(1, CGDisplayBounds(target).width.rounded()))
         guard CGConfigureDisplayOrigin(config, target, 0, 0) == .success else {
             CGCancelDisplayConfiguration(config)
             return false
         }
-        var offsetX = targetWidth
+        // Shift existing physical displays right of the virtual display while preserving their relative layout.
+        let minSavedX = savedLayout.map(\.x).min() ?? 0
+        let shiftX = targetWidth - minSavedX
+        let savedByID = Dictionary(uniqueKeysWithValues: savedLayout.map { ($0.displayID, $0) })
+        var fallbackX = Int(targetWidth) + savedLayout.reduce(0) { max($0, Int($1.x - minSavedX + $1.width)) }
         for other in online where other != target {
-            let b = CGDisplayBounds(other)
-            _ = CGConfigureDisplayOrigin(config, other, offsetX, 0)
-            offsetX += Int32(max(1, b.width.rounded()))
+            if let saved = savedByID[other] {
+                _ = CGConfigureDisplayOrigin(config, other, saved.x + shiftX, saved.y)
+            } else {
+                let w = Int(max(1, CGDisplayBounds(other).width.rounded()))
+                _ = CGConfigureDisplayOrigin(config, other, Int32(fallbackX), 0)
+                fallbackX += w
+            }
         }
         return CGCompleteDisplayConfiguration(config, .forSession) == .success
     }
 
-    private static func applyMode(_ id: CGDirectDisplayID, size: Viewport) -> Bool {
-        guard let mode = hidpiModes(for: id)
-            .filter({ $0.width == size.width && $0.height == size.height })
-            .min(by: { abs($0.refreshRate - 60) < abs($1.refreshRate - 60) }) else { return false }
+    private static func restoreLayout(previousMain: CGDirectDisplayID, savedLayout: [DisplayPlacement]) -> Bool {
+        let online = onlineDisplays()
+        guard online.contains(previousMain) else { return false }
+        var widths: [CGDirectDisplayID: Int32] = [:]
+        for id in online {
+            widths[id] = Int32(max(1, CGDisplayBounds(id).width.rounded()))
+        }
+        let origins = computeRestoredOrigins(
+            online: online,
+            previousMain: previousMain,
+            savedLayout: savedLayout,
+            widths: widths
+        )
+        guard !origins.isEmpty else { return false }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
-        guard CGConfigureDisplayWithDisplayMode(config, id, mode, nil) == .success else {
-            CGCancelDisplayConfiguration(config)
-            return false
+        for (id, x, y) in origins {
+            if id == previousMain {
+                guard CGConfigureDisplayOrigin(config, id, x, y) == .success else {
+                    CGCancelDisplayConfiguration(config)
+                    return false
+                }
+            } else {
+                _ = CGConfigureDisplayOrigin(config, id, x, y)
+            }
         }
         return CGCompleteDisplayConfiguration(config, .forSession) == .success
     }
@@ -192,55 +290,71 @@ final class BuiltInVirtualDisplay {
 
     @discardableResult
     func activateStandalone(allowPhysicalCoexist: Bool) -> Snapshot? {
-        if let existing = snapshot {
-            if Self.onlineDisplays().contains(existing.displayID) { return existing }
-            deactivate(forceImmediate: true)
-        }
-        guard Self.isSupported else { return nil }
-
-        let online = Self.onlineDisplays()
-        let isHeadless = online.isEmpty || (online.count == 1 && Self.isHeadlessPlaceholder(online[0]))
-        if !isHeadless && !allowPhysicalCoexist { return nil }
-
-        let prevMain = CGMainDisplayID()
-        let chosenOrigin: Origin = isHeadless ? .headless : .coexist(previousMain: prevMain)
-
-        guard let created = createDisplay(initialExtra: nil) else { return nil }
-        let (newHandle, newID, book) = created
-
-        // Wait up to 2s for WindowServer to bring the display online with HiDPI modes.
-        var onlineReady = false
-        for _ in 0..<40 {
-            if Self.onlineDisplays().contains(newID), !Self.hidpiModes(for: newID).isEmpty {
-                onlineReady = true
-                break
+        lifecycleQueue.sync {
+            guard !isClosed else { return nil }
+            if let existing = snapshot {
+                if Self.onlineDisplays().contains(existing.displayID) { return existing }
+                deactivateLocked()
             }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        guard onlineReady else {
-            UUVirtualDisplayDestroy(newHandle)
-            return nil
-        }
+            guard Self.isSupported else { return nil }
 
-        // Make our virtual display the temporary main display so UU captures it seamlessly.
-        _ = Self.setMainDisplay(newID)
-        for _ in 0..<20 {
-            if CGMainDisplayID() == newID { break }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
+            let online = Self.onlineDisplays()
+            let isHeadless = online.isEmpty || (online.count == 1 && Self.isHeadlessPlaceholder(online[0]))
+            if !isHeadless && !allowPhysicalCoexist { return nil }
 
-        lock.lock()
-        handle = newHandle
-        activeID = newID
-        origin = chosenOrigin
-        modeBook = book
-        lock.unlock()
-        return Snapshot(displayID: newID, origin: chosenOrigin)
+            let prevMain = CGMainDisplayID()
+            let savedLayout = Self.captureLayout(for: online)
+            let chosenOrigin: Origin = isHeadless ? .headless : .coexist(previousMain: prevMain, savedLayout: savedLayout)
+
+            guard let created = createDisplay() else { return nil }
+            let (newHandle, newID, book) = created
+
+            // Wait up to 2s for WindowServer to bring the display online with HiDPI modes.
+            var onlineReady = false
+            for _ in 0..<40 {
+                if isClosed {
+                    UUVirtualDisplayDestroy(newHandle)
+                    return nil
+                }
+                if Self.onlineDisplays().contains(newID), !Self.hidpiModes(for: newID).isEmpty {
+                    onlineReady = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            guard onlineReady, !isClosed else {
+                UUVirtualDisplayDestroy(newHandle)
+                return nil
+            }
+
+            // Make our virtual display the temporary main display so UU captures it seamlessly.
+            _ = Self.promoteVirtualDisplay(newID, savedLayout: savedLayout)
+            for _ in 0..<20 {
+                if isClosed { break }
+                if CGMainDisplayID() == newID { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+
+            if isClosed {
+                if case .coexist(let prev, let layout) = chosenOrigin {
+                    _ = Self.restoreLayout(previousMain: prev, savedLayout: layout)
+                }
+                UUVirtualDisplayDestroy(newHandle)
+                return nil
+            }
+
+            stateLock.lock()
+            handle = newHandle
+            activeID = newID
+            origin = chosenOrigin
+            modeBook = book
+            stateLock.unlock()
+            return Snapshot(displayID: newID, origin: chosenOrigin)
+        }
     }
 
-    private func createDisplay(initialExtra: Viewport?) -> (UnsafeMutableRawPointer, CGDirectDisplayID, BuiltInModeBook)? {
-        var book = BuiltInModeBook()
-        if let initialExtra { _ = book.include(initialExtra, current: nil) }
+    private func createDisplay() -> (UnsafeMutableRawPointer, CGDirectDisplayID, BuiltInModeBook)? {
+        let book = BuiltInModeBook()
         guard let h = Self.displayName.withCString({ cstr in
             UUVirtualDisplayCreate(Self.vendorID, Self.modelID, Self.serialNum, cstr, Self.maxPixelsWide, Self.maxPixelsHigh)
         }) else { return nil }
@@ -255,42 +369,48 @@ final class BuiltInVirtualDisplay {
     // MARK: - In-Place Hot Mode Update
 
     // Adds a new HiDPI mode to the existing CGVirtualDisplay without tearing down the display.
-    // Returns true if applySettings: succeeded (or the mode was already registered).
+    // Serialized with lifecycle teardown so the CGVirtualDisplay handle can never be freed mid-call.
     func ensureMode(_ desired: Viewport, current: Viewport?) -> Bool {
-        lock.lock()
-        guard let h = handle, activeID != 0 else {
-            lock.unlock()
-            return false
+        lifecycleQueue.sync {
+            guard !isClosed, let h = handle, activeID != 0 else { return false }
+            return modeBook.includeIfApplied(desired, current: current) { modes in
+                Self.pushModes(h, modes)
+            }
         }
-        let changed = modeBook.include(desired, current: current)
-        let modes = modeBook.allModes
-        lock.unlock()
-
-        if !changed { return true }
-        return Self.pushModes(h, modes)
     }
 
     // MARK: - Safe Teardown / Handback
 
-    // Releases the built-in virtual display cleanly and restores the previous main display if needed.
-    func deactivate(forceImmediate: Bool = false) {
-        lock.lock()
-        guard let h = handle else {
-            lock.unlock()
-            return
+    // Releases the built-in virtual display cleanly and restores the previous main display & layout.
+    func deactivate() {
+        lifecycleQueue.sync {
+            deactivateLocked()
         }
+    }
+
+    // Permanent teardown on app exit: aborts any in-flight activation poll immediately.
+    func shutdown() {
+        stateLock.lock()
+        closed = true
+        stateLock.unlock()
+        lifecycleQueue.sync {
+            deactivateLocked()
+        }
+    }
+
+    private func deactivateLocked() {
+        guard let h = handle else { return }
         let id = activeID
         let currentOrigin = origin
-        lock.unlock()
 
         switch currentOrigin {
         case .headless, .none:
             break
 
-        case .coexist(let previousMain):
+        case .coexist(let previousMain, let savedLayout):
             let online = Self.onlineDisplays()
-            if online.contains(previousMain) && CGMainDisplayID() == id {
-                _ = Self.setMainDisplay(previousMain)
+            if online.contains(previousMain) && (CGMainDisplayID() == id || online.count > 1) {
+                _ = Self.restoreLayout(previousMain: previousMain, savedLayout: savedLayout)
                 for _ in 0..<16 {
                     if CGMainDisplayID() == previousMain { break }
                     Thread.sleep(forTimeInterval: 0.05)
@@ -298,16 +418,12 @@ final class BuiltInVirtualDisplay {
             }
         }
 
-        lock.lock()
-        guard handle == h else {
-            lock.unlock()
-            return
-        }
+        stateLock.lock()
         handle = nil
         activeID = 0
         origin = nil
         modeBook.reset()
-        lock.unlock()
+        stateLock.unlock()
 
         UUVirtualDisplayDestroy(h)
     }

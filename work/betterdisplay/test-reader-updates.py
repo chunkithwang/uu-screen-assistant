@@ -63,6 +63,30 @@ check(UUViewerMatcher.resolve(sample:single,targetName:"") == .matched(width:203
 check(UUViewerMatcher.resolve(sample:single,targetName:"16F-PC47") == .missingTarget(target:"16F-PC47",available:["Mac mini M4 Pro"]))
 let dup = ReaderFiles.Sample(session:uuid,updated:7,trusted:true,controllers:0,outbound:true,width:nil,height:nil,windows:[w1,w1])
 check(UUViewerMatcher.resolve(sample:dup,targetName:"Mac mini M4 Pro") == .ambiguousTarget(target:"Mac mini M4 Pro",count:2))
+// Fullscreen collapsed viewer fallback name extraction & disambiguation
+let mainItems: [(role: String, value: String, desc: String)] = [
+    ("AXStaticText", "我的设备", ""),
+    ("AXImage", "", "icon device macos 20 on"),
+    ("AXStaticText", "公司电脑", ""),
+    ("AXImage", "", "icon device controlling count "),
+    ("AXStaticText", "1", ""),
+    ("AXImage", "", "icon device win 20 on"),
+    ("AXStaticText", "16F-PC47", ""),
+    ("AXStaticText", "已建立远程连接", ""),
+    ("AXStaticText", "显示远控窗口", ""),
+    ("AXStaticText", "本机", ""),
+    ("AXStaticText", "在线", ""),
+    ("AXStaticText", "公司电脑", "")
+]
+let parsedMain = UUViewerMatcher.extractActiveControlledDevices(from: mainItems)
+check(parsedMain.active == ["公司电脑"] && parsedMain.localSelected == "公司电脑")
+check(UUViewerMatcher.resolveFullscreenFallbackName(cached: "公司电脑", knownWindowNames: [], mainWindowActive: [], localSelected: nil, unnamedFullscreenCount: 2) == "公司电脑")
+check(UUViewerMatcher.resolveFullscreenFallbackName(cached: nil, knownWindowNames: [], mainWindowActive: ["公司电脑"], localSelected: nil, unnamedFullscreenCount: 1) == "公司电脑")
+check(UUViewerMatcher.resolveFullscreenFallbackName(cached: nil, knownWindowNames: ["16F-PC47"], mainWindowActive: ["公司电脑", "16F-PC47"], localSelected: nil, unnamedFullscreenCount: 1) == "公司电脑")
+check(UUViewerMatcher.resolveFullscreenFallbackName(cached: nil, knownWindowNames: [], mainWindowActive: ["公司电脑", "16F-PC47"], localSelected: "公司电脑", unnamedFullscreenCount: 1) == "公司电脑")
+check(UUViewerMatcher.resolveFullscreenFallbackName(cached: nil, knownWindowNames: [], mainWindowActive: ["公司电脑", "16F-PC47"], localSelected: nil, unnamedFullscreenCount: 1) == "")
+check(UUViewerMatcher.resolveFullscreenFallbackName(cached: nil, knownWindowNames: [], mainWindowActive: ["公司电脑"], localSelected: "公司电脑", unnamedFullscreenCount: 2) == "")
+
 // Legacy reader without windows field
 check(UUViewerMatcher.resolve(sample:r,targetName:"") == .matched(width:1748,height:1003,name:""))
 check(UUViewerMatcher.resolve(sample:r,targetName:"Mac mini M4 Pro") == .legacyNeedsUpgrade(target:"Mac mini M4 Pro"))

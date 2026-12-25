@@ -127,14 +127,54 @@ enum VirtualModes {
 
     final class ApplyState {
         private let lock = NSLock()
+        private let group = DispatchGroup()
+        private var entered = false
         private var done = false
         private var ok = false
+        private var process: Process?
+        private var cancelled = false
+
+        func begin() {
+            lock.lock()
+            if !entered {
+                entered = true
+                group.enter()
+            }
+            lock.unlock()
+        }
+
+        func attach(_ p: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            process = p
+            return true
+        }
+
         func finish(ok: Bool) {
             lock.lock()
             self.ok = ok
             self.done = true
+            self.process = nil
+            let shouldLeave = entered
+            entered = false
             lock.unlock()
+            if shouldLeave { group.leave() }
         }
+
+        func wait(timeout: TimeInterval) {
+            _ = group.wait(timeout: .now() + timeout)
+        }
+
+        func cancelAndWait(timeout: TimeInterval) {
+            lock.lock()
+            cancelled = true
+            let p = process
+            lock.unlock()
+            if let p, p.isRunning { p.terminate() }
+            _ = group.wait(timeout: .now() + timeout)
+        }
+
         var failed: Bool {
             lock.lock()
             defer { lock.unlock() }
@@ -156,8 +196,34 @@ enum VirtualModes {
             let state = ApplyState()
             let listArg = "-resolutionList=" + encode(next.list)
             let tag = settings.virtualTag
+            let plan = self
+            state.begin()
             DispatchQueue.global(qos: .userInitiated).async {
-                let ok = command("set", listArg, tag: tag, timeoutSeconds: 10) != nil
+                guard FileManager.default.isExecutableFile(atPath: betterDisplayPath) else {
+                    state.finish(ok: false)
+                    return
+                }
+                let p = Process(), out = Pipe()
+                p.executableURL = URL(fileURLWithPath: betterDisplayPath)
+                p.arguments = ["set", "-type=VirtualScreen", "-tagID=" + tag, listArg]
+                p.standardOutput = out
+                p.standardError = FileHandle.nullDevice
+                guard state.attach(p) else {
+                    state.finish(ok: false)
+                    return
+                }
+                do { try p.run() } catch {
+                    state.finish(ok: false)
+                    return
+                }
+                let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                timeout.cancel()
+                let text = String(data: data, encoding: .utf8) ?? ""
+                let ok = p.terminationStatus == 0 && !text.contains("Failed")
+                if ok { plan.record() }
                 state.finish(ok: ok)
             }
             return state
@@ -345,6 +411,29 @@ enum VirtualResize {
         return false
     }
 
+    static func evaluateStandaloneInbound(
+        sample: ReaderFiles.Sample?,
+        session: UUID?,
+        now: TimeInterval,
+        allowTransientUnknown: Bool,
+        hasDisplayAssertion: () -> Bool
+    ) -> Bool {
+        if let session, let sample, sample.session == session {
+            guard sample.trusted else { return false }
+            if sample.valid(for: session, at: now) {
+                if let controllers = sample.controllers { return controllers == 1 }
+                return allowTransientUnknown || hasDisplayAssertion()
+            }
+            if (0...8).contains(now - sample.updated) {
+                if let controllers = sample.controllers {
+                    return allowTransientUnknown && controllers == 1
+                }
+                return allowTransientUnknown || hasDisplayAssertion()
+            }
+        }
+        return allowTransientUnknown && hasDisplayAssertion()
+    }
+
     static func onlyVirtual(_ id: CGDirectDisplayID, settings: DisplaySettings = .local) -> Bool {
         var count: UInt32 = 0
         return CGGetOnlineDisplayList(0, nil, &count) == .success && count == 1
@@ -404,7 +493,13 @@ enum VirtualResize {
         let sessionStamp: Date
         let isPermitted: (_ allowTransientUnknown: Bool) -> Bool
         var lockFD: Int32 = -1
-        defer { if lockFD >= 0 { close(lockFD) } }
+        func releaseLock() {
+            if lockFD >= 0 {
+                close(lockFD)
+                lockFD = -1
+            }
+        }
+        defer { releaseLock() }
 
         switch authority {
         case .guardService:
@@ -526,7 +621,10 @@ enum VirtualResize {
                     var ready = 0
                     for tick in 0..<160 {
                         Thread.sleep(forTimeInterval:0.05)
-                        guard isPermitted(true) else { return waiting }
+                        guard isPermitted(true) else {
+                            applyState.cancelAndWait(timeout: 0.6)
+                            return waiting
+                        }
                         let candidate = CGMainDisplayID()
                         guard onlyVirtual(candidate, settings: settings), let observed = CGDisplayCopyDisplayMode(candidate) else {
                             ready = 0
@@ -545,7 +643,11 @@ enum VirtualResize {
                         matches = available
                         if ready >= 2 { break }
                     }
-                    guard ready >= 2 else { return "未确认新增模式，保留当前画面，不重复重建" }
+                    guard ready >= 2 else {
+                        applyState.wait(timeout: 2.0)
+                        return "未确认新增模式，保留当前画面，不重复重建"
+                    }
+                    applyState.wait(timeout: 1.5)
                     plan.record()
                     rebuilt = true
                 }
@@ -576,11 +678,17 @@ enum VirtualResize {
             if let after = CGDisplayCopyDisplayMode(id), points(after) == target && after.pixelWidth == mode.pixelWidth {
                 confirmed += 1
                 if confirmed == 2 {
+                    // Mode is confirmed and no further display writes will happen; release the guard
+                    // lock before the StarFlight refit hold so disconnect recovery is never delayed.
+                    releaseLock()
                     if rebuilt {
                         // After a virtual screen rebuild, UURemoteServer's SCStream stops with
                         // frameStatus=7 and the controller UU client needs ~2-2.5s to re-attach
                         // and refit adaptive scaling (clearing temporary 4-sided black borders).
-                        Thread.sleep(forTimeInterval: 1.4)
+                        for _ in 0..<14 {
+                            Thread.sleep(forTimeInterval: 0.10)
+                            if !isPermitted(true) { break }
+                        }
                     }
                     resolved(target)
                     return label

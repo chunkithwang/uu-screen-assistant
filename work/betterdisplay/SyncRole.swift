@@ -32,6 +32,42 @@ enum SyncRole: String {
     }
 }
 
+// Holds controller `.send` briefly across transient missing samples without hiding explicit
+// disconnects, incoming control, or revoked Accessibility authorization.
+struct ControllerGrace {
+    static let maxTransientTicks = 5
+    private(set) var ticks = 0
+
+    struct Decision: Equatable {
+        let role: SyncRole
+        let inGrace: Bool
+    }
+
+    mutating func step(
+        current: SyncRole,
+        rawNext: SyncRole,
+        rawOutbound: Bool?,
+        rawIncoming: Int?,
+        explicitUntrusted: Bool
+    ) -> Decision {
+        if !explicitUntrusted
+            && rawNext == .idle
+            && current == .send
+            && rawOutbound != false
+            && rawIncoming == nil
+            && ticks < Self.maxTransientTicks {
+            ticks += 1
+            return Decision(role: current, inGrace: true)
+        }
+        ticks = 0
+        return Decision(role: rawNext, inGrace: false)
+    }
+
+    mutating func reset() {
+        ticks = 0
+    }
+}
+
 struct DisplaySettings: Decodable, Equatable {
     let virtualTag: String
     let virtualVendor, virtualModel: UInt32

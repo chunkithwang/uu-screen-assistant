@@ -1,10 +1,48 @@
 import AppKit
 import ApplicationServices
 
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 enum UUWindow {
+    private static var cachedNamesByWindowID: [CGWindowID: String] = [:]
+
     private static func attr(_ e: AXUIElement, _ key: String) -> AnyObject? {
         var v: AnyObject?
         return AXUIElementCopyAttributeValue(e, key as CFString, &v) == .success ? v : nil
+    }
+
+    private static func windowID(of w: AXUIElement) -> CGWindowID {
+        var wid: CGWindowID = 0
+        return _AXUIElementGetWindow(w, &wid) == .success ? wid : 0
+    }
+
+    private static func collectMainWindowItems(from windows: [AXUIElement]) -> [(role: String, value: String, desc: String)] {
+        var items: [(role: String, value: String, desc: String)] = []
+        for window in windows {
+            let children = attr(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            let roles = children.map { attr($0, kAXRoleAttribute) as? String ?? "" }
+            guard roles.contains(kAXSplitGroupRole) else { continue }
+            var remaining = 1200
+            func walk(_ el: AXUIElement, _ depth: Int) {
+                guard depth < 14, remaining > 0 else { return }
+                remaining -= 1
+                let role = attr(el, kAXRoleAttribute) as? String ?? ""
+                if role == kAXStaticTextRole {
+                    let val = attr(el, kAXValueAttribute) as? String ?? ""
+                    if !val.isEmpty { items.append((role, val, "")) }
+                } else if role == kAXImageRole {
+                    let desc = attr(el, kAXDescriptionAttribute) as? String ?? ""
+                    if !desc.isEmpty { items.append((role, "", desc)) }
+                }
+                for child in attr(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+                    walk(child, depth + 1)
+                }
+            }
+            walk(window, 0)
+            break
+        }
+        return items
     }
 
     static func direction() -> UUConnectionStatus {
@@ -33,12 +71,21 @@ enum UUWindow {
     static func viewports() -> [ReaderFiles.WindowSample] {
         guard AXIsProcessTrusted(),
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote").first,
-              !app.isHidden else { return [] }
+              !app.isHidden else {
+            cachedNamesByWindowID.removeAll()
+            return []
+        }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.25)
         guard let windows = attr(root, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
+
+        var liveIDs = Set<CGWindowID>()
         var candidates: [ReaderFiles.WindowSample] = []
+        var fullscreenPending: [(wid: CGWindowID, width: Int, height: Int)] = []
+
         for w in windows {
+            let wid = windowID(of: w)
+            if wid != 0 { liveIDs.insert(wid) }
             guard attr(w, kAXMinimizedAttribute) as? Bool != true,
                   let value = attr(w, kAXSizeAttribute), CFGetTypeID(value) == AXValueGetTypeID(),
                   let children = attr(w, kAXChildrenAttribute) as? [AXUIElement] else { continue }
@@ -46,33 +93,79 @@ enum UUWindow {
             guard AXValueGetValue(value as! AXValue, .cgSize, &size), size.width >= 640 else { continue }
             let full = attr(w, "AXFullScreen") as? Bool == true
             // The UU device list has a split group. Only the remote viewer has
-            // a session timer and media controls in the top strip.
+            // a session timer and media controls in the top strip (or a collapsed
+            // floating ball when in macOS native fullscreen).
             let roles = children.map { attr($0, kAXRoleAttribute) as? String ?? "" }
-            guard !roles.contains(kAXSplitGroupRole), roles.filter({ $0 == kAXImageRole }).count >= 2 else { continue }
+            guard !roles.contains(kAXSplitGroupRole) else { continue }
 
             var timerIndex: Int?
-            for (idx, item) in children.enumerated() {
-                guard roles[idx] == kAXStaticTextRole,
-                      let text = attr(item, kAXValueAttribute) as? String else { continue }
-                if text.range(of: #"^\d{1,3}:\d{2}:\d{2}$"#, options: .regularExpression) != nil {
-                    timerIndex = idx
-                    break
+            if roles.filter({ $0 == kAXImageRole }).count >= 2 {
+                for (idx, item) in children.enumerated() {
+                    guard roles[idx] == kAXStaticTextRole,
+                          let text = attr(item, kAXValueAttribute) as? String else { continue }
+                    if text.range(of: #"^\d{1,3}:\d{2}:\d{2}$"#, options: .regularExpression) != nil {
+                        timerIndex = idx
+                        break
+                    }
                 }
             }
-            guard let timerIndex else { continue }
 
-            let headerTexts: [String] = (0..<timerIndex).compactMap { idx in
-                guard roles[idx] == kAXStaticTextRole else { return nil }
-                return attr(children[idx], kAXValueAttribute) as? String
+            if let timerIndex {
+                let headerTexts: [String] = (0..<timerIndex).compactMap { idx in
+                    guard roles[idx] == kAXStaticTextRole else { return nil }
+                    return attr(children[idx], kAXValueAttribute) as? String
+                }
+                let title = attr(w, kAXTitleAttribute) as? String
+                let deviceName = UUViewerMatcher.extractDeviceName(headerTexts: headerTexts, windowTitle: title)
+                if wid != 0 && !deviceName.isEmpty {
+                    cachedNamesByWindowID[wid] = deviceName
+                }
+                let viewport = (Int(size.width), Int(size.height) - (full ? 0 : 40))
+                if (640...8192).contains(viewport.0), (360...8192).contains(viewport.1) {
+                    candidates.append(ReaderFiles.WindowSample(name: deviceName, width: viewport.0, height: viewport.1))
+                    if candidates.count >= 16 { break }
+                }
+                continue
             }
-            let title = attr(w, kAXTitleAttribute) as? String
-            let deviceName = UUViewerMatcher.extractDeviceName(headerTexts: headerTexts, windowTitle: title)
-            let viewport = (Int(size.width), Int(size.height) - (full ? 0 : 40))
-            if (640...8192).contains(viewport.0), (360...8192).contains(viewport.1) {
-                candidates.append(ReaderFiles.WindowSample(name: deviceName, width: viewport.0, height: viewport.1))
-                if candidates.count >= 16 { break }
+
+            // In macOS native fullscreen, UU collapses its top bar into a single floating ball image
+            // (or hides all chrome when configured), leaving no timer or device name in the viewer tree.
+            let identifier = attr(w, kAXIdentifierAttribute) as? String
+            let hasFloatingBall = children.enumerated().contains { idx, child in
+                guard roles[idx] == kAXImageRole,
+                      let desc = attr(child, kAXDescriptionAttribute) as? String else { return false }
+                return desc.localizedCaseInsensitiveContains("floating ball")
+            }
+            if full && !roles.contains(kAXToolbarRole) && identifier != "MessageCenterWindow" && (hasFloatingBall || children.isEmpty) {
+                let viewport = (Int(size.width), Int(size.height))
+                if (640...8192).contains(viewport.0), (360...8192).contains(viewport.1) {
+                    fullscreenPending.append((wid: wid, width: viewport.0, height: viewport.1))
+                }
             }
         }
+
+        if !fullscreenPending.isEmpty {
+            let knownNames = candidates.map(\.name).filter { !$0.isEmpty }
+            let unnamedCount = fullscreenPending.filter { entry in
+                entry.wid == 0 || (cachedNamesByWindowID[entry.wid]?.isEmpty ?? true)
+            }.count
+            let mainInfo: (active: [String], localSelected: String?) = unnamedCount > 0
+                ? UUViewerMatcher.extractActiveControlledDevices(from: collectMainWindowItems(from: windows))
+                : ([], nil)
+            for entry in fullscreenPending where candidates.count < 16 {
+                let cached = entry.wid != 0 ? cachedNamesByWindowID[entry.wid] : nil
+                let resolvedName = UUViewerMatcher.resolveFullscreenFallbackName(
+                    cached: cached,
+                    knownWindowNames: knownNames,
+                    mainWindowActive: mainInfo.active,
+                    localSelected: mainInfo.localSelected,
+                    unnamedFullscreenCount: unnamedCount
+                )
+                candidates.append(ReaderFiles.WindowSample(name: resolvedName, width: entry.width, height: entry.height))
+            }
+        }
+
+        cachedNamesByWindowID = cachedNamesByWindowID.filter { liveIDs.contains($0.key) }
         return candidates
     }
 }
@@ -133,7 +226,8 @@ final class WindowReader: NSObject, NSApplicationDelegate {
             outbound: direction.outbound,
             width: single?.width,
             height: single?.height,
-            windows: windows
+            windows: windows,
+            readerVersion: ReaderFiles.currentReaderVersion
         )
         if let old = previous, old.session == sample.session, old.trusted == trusted,
            old.controllers == sample.controllers, old.outbound == sample.outbound,

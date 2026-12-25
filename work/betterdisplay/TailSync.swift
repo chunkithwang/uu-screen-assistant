@@ -41,7 +41,7 @@ final class TailSync: ObservableObject {
             defaults.set(builtInVirtual, forKey: "tail.builtInVirtual")
             if !builtInVirtual {
                 worker.async {
-                    self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+                    self.builtInVirtualDisplay.deactivate()
                     self.builtInAttemptedAt = -Double.infinity
                     self.builtInIdleTicks = 0
                     DispatchQueue.main.async {
@@ -60,7 +60,8 @@ final class TailSync: ObservableObject {
     private var filter = ViewportFilter()
     private var sampling = false
     private var missedViewportTicks = 0
-    private var transientIdleTicks = 0
+    private var controllerGrace = ControllerGrace()
+    private var everTrusted = false
     private var lastResize = -Double.infinity
     private var generation = 0 {
         didSet { pendingViewport = nil; latestMode = nil }
@@ -81,7 +82,7 @@ final class TailSync: ObservableObject {
     func finishReader() { reader.stop() }
     func shutdown() {
         reader.stop()
-        builtInVirtualDisplay.deactivate(forceImmediate: true)
+        builtInVirtualDisplay.shutdown()
     }
     private var sending: Bool { role == .send }
     @Published private(set) var selected: String
@@ -182,10 +183,11 @@ final class TailSync: ObservableObject {
         builtInSessionStamp = nil
         builtInVirtualActive = false
         unavailableHint = ""
-        transientIdleTicks = 0
+        controllerGrace.reset()
+        everTrusted = false
         worker.async {
             self.standaloneProbe.reset()
-            self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+            self.builtInVirtualDisplay.deactivate()
             self.builtInAttemptedAt = -Double.infinity
             self.builtInIdleTicks = 0
         }
@@ -251,20 +253,24 @@ final class TailSync: ObservableObject {
         let targetName = selectedPeerName
         let previousTarget = standaloneTarget
         let useBuiltIn = builtInVirtual
+        let wasTrusted = everTrusted
         worker.async {
             let trusted = report?.trusted == true
+            let explicitUntrusted = report != nil && report?.trusted == false
+            let trustedOrRecent = trusted || (wasTrusted && report == nil)
             let now = ProcessInfo.processInfo.systemUptime
             let status = VirtualResize.direction(self.dir)
             let rawIncoming = status?.controllers ?? report?.controllers
             // When the controlled Mac's UU window is closed/hidden or AX stalls briefly,
             // UURemoteServer still holds PreventUserIdleDisplaySleep ("UURemote Disable Display Sleep").
-            // Explicit AX counts (0 or >1) always take precedence over the assertion fallback.
-            let assertionInbound = self.standalone && rawIncoming == nil && VirtualResize.uuInboundDisplayAssertion()
+            // Require trusted AX (or brief nil gap after being trusted) so untrusted sessions never bypass
+            // multi-controller checks, and let explicit AX counts (0 or >1) always take precedence.
+            let assertionInbound = self.standalone && trustedOrRecent && rawIncoming == nil && VirtualResize.uuInboundDisplayAssertion()
             let incoming = rawIncoming ?? (assertionInbound ? 1 : nil)
             let snapshot = FileManager.default.fileExists(atPath:self.dir.appendingPathComponent("session.json").path)
             let guardActive = VirtualResize.active(self.dir)
             let detectedNames = (trusted ? report?.windows : nil).map(UUViewerMatcher.uniqueNames(in:)) ?? []
-            let outdated = trusted && report != nil && report?.windows == nil
+            let outdated = trusted && report != nil && (report?.windows == nil || (report?.readerVersion ?? 1) < ReaderFiles.currentReaderVersion)
             let resolution: UUViewerMatcher.Resolution = {
                 guard trusted, !snapshot, let report else { return .none }
                 return UUViewerMatcher.resolve(sample: report, targetName: targetName)
@@ -285,7 +291,7 @@ final class TailSync: ObservableObject {
                 installed = true
                 active = guardActive
                 if self.builtInVirtualDisplay.isActive {
-                    self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+                    self.builtInVirtualDisplay.deactivate()
                 }
                 self.builtInAttemptedAt = -Double.infinity
                 self.builtInIdleTicks = 0
@@ -294,7 +300,7 @@ final class TailSync: ObservableObject {
                 if betterDisplayInstalled {
                     // BetterDisplay is installed: always use BetterDisplay, never hijack or create CGVirtualDisplay.
                     if self.builtInVirtualDisplay.isActive {
-                        self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+                        self.builtInVirtualDisplay.deactivate()
                     }
                     self.builtInAttemptedAt = -Double.infinity
                     switch self.standaloneProbe.detect(now: now) {
@@ -313,17 +319,22 @@ final class TailSync: ObservableObject {
                     }
                 } else {
                     // No BetterDisplay installed: use built-in CGVirtualDisplay.
-                    if useBuiltIn,
-                       let snap = self.builtInVirtualDisplay.snapshot,
-                       BuiltInVirtualDisplay.onlineDisplays().contains(snap.displayID) {
+                    let online = BuiltInVirtualDisplay.onlineDisplays()
+                    if useBuiltIn, let snap = self.builtInVirtualDisplay.snapshot, online.contains(snap.displayID) {
                         installed = true
                         active = true
                     } else if useBuiltIn && BuiltInVirtualDisplay.isSupported {
-                        if self.builtInVirtualDisplay.snapshot == nil && now - self.builtInAttemptedAt >= 15 {
+                        if self.builtInVirtualDisplay.snapshot != nil {
+                            // Previous virtual display went offline (e.g. sleep/wake); clear stale handle and recover.
+                            self.builtInVirtualDisplay.deactivate()
+                            self.builtInAttemptedAt = -Double.infinity
+                        }
+                        if now - self.builtInAttemptedAt >= 15 {
                             self.builtInAttemptedAt = now
                             _ = self.builtInVirtualDisplay.activateStandalone(allowPhysicalCoexist: true)
                         }
-                        if self.builtInVirtualDisplay.snapshot != nil {
+                        if let snap = self.builtInVirtualDisplay.snapshot,
+                           BuiltInVirtualDisplay.onlineDisplays().contains(snap.displayID) {
                             installed = true
                             active = true
                         } else {
@@ -332,6 +343,9 @@ final class TailSync: ObservableObject {
                             hint = "本机已被控制，但无法创建内置虚拟屏。请检查系统显示状态，或安装 BetterDisplay 虚拟屏。"
                         }
                     } else {
+                        if self.builtInVirtualDisplay.isActive {
+                            self.builtInVirtualDisplay.deactivate()
+                        }
                         installed = false
                         active = false
                         hint = "本机已被控制。当前未安装 BetterDisplay，可开启下方「内置虚拟屏」自动同步分辨率。"
@@ -341,11 +355,11 @@ final class TailSync: ObservableObject {
                 installed = false
                 active = false
                 if self.builtInVirtualDisplay.isActive {
-                    let transientUnknown = (trusted || assertionInbound) && incoming == nil && !hasRemoteWindow && !betterDisplayInstalled
+                    let transientUnknown = !explicitUntrusted && rawIncoming == nil && !hasRemoteWindow && !betterDisplayInstalled
                     if transientUnknown && self.builtInIdleTicks < 10 {
                         self.builtInIdleTicks += 1
                     } else {
-                        self.builtInVirtualDisplay.deactivate(forceImmediate: true)
+                        self.builtInVirtualDisplay.deactivate()
                         self.builtInIdleTicks = 0
                         self.builtInAttemptedAt = -Double.infinity
                     }
@@ -364,17 +378,21 @@ final class TailSync: ObservableObject {
             DispatchQueue.main.async {
                 self.probing = false
                 guard version == self.generation, self.enabled else { return }
-                // Avoid briefly flashing "等待 UU 连接" when the controller viewer toolbar auto-hides
-                // or WindowReader misses a single sample tick; explicit disconnect (rawOutbound == false
-                // or rawIncoming == 0) still transitions immediately.
-                let next: SyncRole
-                if rawNext == .idle && self.role == .send && rawOutbound != false && rawIncoming == nil && self.transientIdleTicks < 5 {
-                    self.transientIdleTicks += 1
-                    next = self.role
-                } else {
-                    self.transientIdleTicks = 0
-                    next = rawNext
+                if trusted {
+                    self.everTrusted = true
+                } else if explicitUntrusted {
+                    self.everTrusted = false
                 }
+                // Avoid briefly flashing "等待 UU 连接" or cancelling StarFlight when WindowReader
+                // misses a single sample tick; explicit disconnect or revoked permission transitions immediately.
+                let grace = self.controllerGrace.step(
+                    current: self.role,
+                    rawNext: rawNext,
+                    rawOutbound: rawOutbound,
+                    rawIncoming: rawIncoming,
+                    explicitUntrusted: explicitUntrusted
+                )
+                let next = grace.role
                 if self.detectedWindows != detectedNames { self.detectedWindows = detectedNames }
                 if self.readerOutdated != outdated { self.readerOutdated = outdated }
                 if self.unavailableHint != hint { self.unavailableHint = hint }
@@ -392,11 +410,13 @@ final class TailSync: ObservableObject {
                 } else {
                     self.builtInSessionStamp = nil
                 }
-                self.needsPermission = !trusted && !assertionInbound && (next == .send || next == .idle)
-                if !trusted && !assertionInbound {
-                    self.pendingViewport = nil
-                    self.filter = ViewportFilter()
-                    self.flight.cancel()
+                if !grace.inGrace {
+                    self.needsPermission = !trusted && !assertionInbound && (next == .send || next == .idle)
+                    if !trusted && !assertionInbound {
+                        self.pendingViewport = nil
+                        self.filter = ViewportFilter()
+                        self.flight.cancel()
+                    }
                 }
                 if next != self.role {
                     self.flight.cancel()
@@ -495,30 +515,18 @@ final class TailSync: ObservableObject {
                 return
             }
             let authority: VirtualResize.Authority
-            let readerSession = reader.currentSession
             let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
-            let standaloneInbound: (_ allowTransientUnknown: Bool) -> Bool = { allowTransientUnknown in
-                if let readerSession,
-                   let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL) {
-                    let now = Date().timeIntervalSince1970
-                    if sample.valid(for: readerSession, at: now), sample.trusted {
-                        if let controllers = sample.controllers { return controllers == 1 }
-                        return allowTransientUnknown || VirtualResize.uuInboundDisplayAssertion()
-                    }
-                    if allowTransientUnknown,
-                       sample.session == readerSession,
-                       sample.trusted,
-                       (0...8).contains(now - sample.updated),
-                       sample.controllers == nil || sample.controllers == 1 {
-                        return true
-                    }
-                    // If explicit non-1 count was just seen, refuse even if assertion lingers briefly.
-                    if sample.session == readerSession, sample.trusted, (0...8).contains(now - sample.updated),
-                       let controllers = sample.controllers, controllers != 1 {
-                        return false
-                    }
-                }
-                return VirtualResize.uuInboundDisplayAssertion()
+            let standaloneInbound: (_ allowTransientUnknown: Bool) -> Bool = { [weak self] allowTransientUnknown in
+                guard let self else { return false }
+                let session = self.reader.currentSession
+                let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL)
+                return VirtualResize.evaluateStandaloneInbound(
+                    sample: sample,
+                    session: session,
+                    now: Date().timeIntervalSince1970,
+                    allowTransientUnknown: allowTransientUnknown,
+                    hasDisplayAssertion: { VirtualResize.uuInboundDisplayAssertion() }
+                )
             }
             if let snap = builtInVirtualDisplay.snapshot {
                 let stamp = builtInSessionStamp ?? Date()
@@ -954,7 +962,7 @@ struct SyncSettings: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("建议更新窗口读取器")
                             .font(.subheadline.weight(.semibold))
-                        Text("当前已安装的「UU 窗口读取器」为旧版，更新后可读取 UU 远控窗口名称并支持多窗口按设备名匹配。更新后如系统提示，请在辅助功能中重新勾选。")
+                        Text("当前已安装的「UU 窗口读取器」为旧版，更新后支持全屏远控窗口识别及多窗口按设备名匹配。更新后如系统提示，请在辅助功能中重新勾选。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

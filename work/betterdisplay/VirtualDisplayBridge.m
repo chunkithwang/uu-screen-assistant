@@ -26,7 +26,6 @@
 @property (nonatomic) CGPoint greenPrimary;
 @property (nonatomic) CGPoint bluePrimary;
 @property (nonatomic) CGPoint whitePoint;
-@property (copy, nonatomic) void (^terminationHandler)(id, id);
 @end
 
 @interface CGVirtualDisplay : NSObject

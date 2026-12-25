@@ -6,6 +6,7 @@ enum ReaderFiles {
         .appendingPathComponent("Library/Application Support/UUDisplayGuard/WindowReader", isDirectory: true)
     static let appName = "UU 窗口读取器.app"
     static let bundleID = "local.uudisplay.windowreader"
+    static let currentReaderVersion = 2
 
     struct Lease: Codable {
         let session: UUID
@@ -33,6 +34,7 @@ enum ReaderFiles {
         let width: Int?
         let height: Int?
         let windows: [WindowSample]?
+        let readerVersion: Int?
 
         init(
             session: UUID,
@@ -42,7 +44,8 @@ enum ReaderFiles {
             outbound: Bool?,
             width: Int?,
             height: Int?,
-            windows: [WindowSample]? = nil
+            windows: [WindowSample]? = nil,
+            readerVersion: Int? = nil
         ) {
             self.session = session
             self.updated = updated
@@ -52,6 +55,7 @@ enum ReaderFiles {
             self.width = width
             self.height = height
             self.windows = windows
+            self.readerVersion = readerVersion
         }
 
         func valid(for id: UUID, at now: TimeInterval) -> Bool {
@@ -123,6 +127,74 @@ enum UUViewerMatcher {
             }
         }
         return result
+    }
+
+    /// Parses the UU main window's AX items to find devices currently marked as controlled
+    /// (`icon device controlling count`) and, when the detail pane shows an active local session
+    /// (`已建立远程连接` + `本机`), the selected device name.
+    static func extractActiveControlledDevices(
+        from items: [(role: String, value: String, desc: String)]
+    ) -> (active: [String], localSelected: String?) {
+        var active: [String] = []
+        var seen = Set<String>()
+        var lastStaticText: String?
+        var seenConnectedBanner = false
+        var seenLocalController = false
+        var sawOnlineLabel = false
+        var selectedName: String?
+
+        for item in items {
+            if item.role == "AXStaticText" {
+                let text = normalize(item.value)
+                guard !text.isEmpty else { continue }
+                if text == "已建立远程连接" {
+                    seenConnectedBanner = true
+                } else if text == "本机" {
+                    seenLocalController = true
+                } else if text == "在线" {
+                    sawOnlineLabel = true
+                } else if sawOnlineLabel && selectedName == nil {
+                    selectedName = text
+                    sawOnlineLabel = false
+                }
+                lastStaticText = text
+            } else if item.role == "AXImage" {
+                if item.desc.localizedCaseInsensitiveContains("icon device controlling count"),
+                   let name = lastStaticText, !name.isEmpty {
+                    let key = name.lowercased()
+                    if seen.insert(key).inserted {
+                        active.append(name)
+                    }
+                }
+            }
+        }
+
+        let localSelected: String? = (seenConnectedBanner && seenLocalController) ? selectedName : nil
+        return (active, localSelected)
+    }
+
+    static func resolveFullscreenFallbackName(
+        cached: String?,
+        knownWindowNames: [String],
+        mainWindowActive: [String],
+        localSelected: String?,
+        unnamedFullscreenCount: Int
+    ) -> String {
+        if let cached = cached.map(normalize), !cached.isEmpty {
+            return cached
+        }
+        guard unnamedFullscreenCount == 1 else { return "" }
+        let remaining = mainWindowActive.filter { candidate in
+            !knownWindowNames.contains { $0.localizedCaseInsensitiveCompare(candidate) == .orderedSame }
+        }
+        if remaining.count == 1 {
+            return remaining[0]
+        }
+        if let sel = localSelected.map(normalize), !sel.isEmpty,
+           remaining.contains(where: { $0.localizedCaseInsensitiveCompare(sel) == .orderedSame }) {
+            return sel
+        }
+        return ""
     }
 
     static func resolve(sample: ReaderFiles.Sample, targetName: String) -> Resolution {

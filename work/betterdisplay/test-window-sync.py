@@ -140,6 +140,77 @@ for w in 1300..<1330 {
 }
 book.reset()
 precondition(book.generated.isEmpty && book.allModes == BuiltInModeBook.baseModes)
+// includeIfApplied must not mutate book when pushModes fails, and must retry cleanly next time
+var pushCalls = 0
+let failApply = book.includeIfApplied(Viewport(1796, 956), current: wide) { _ in
+    pushCalls += 1
+    return false
+}
+precondition(!failApply && pushCalls == 1 && !book.allModes.contains(Viewport(1796, 956)))
+let okApply = book.includeIfApplied(Viewport(1796, 956), current: wide) { modes in
+    pushCalls += 1
+    return modes.contains(Viewport(1796, 956))
+}
+precondition(okApply && pushCalls == 2 && book.allModes.contains(Viewport(1796, 956)))
+let cachedApply = book.includeIfApplied(Viewport(1796, 956), current: wide) { _ in
+    pushCalls += 1
+    return true
+}
+precondition(cachedApply && pushCalls == 2)
+precondition(!book.includeIfApplied(Viewport(900, 500), current: wide) { _ in
+    pushCalls += 1
+    return true
+} && pushCalls == 2)
+
+// Multi-display layout restoration preserves negative X and vertical Y offsets
+let savedLayout: [BuiltInVirtualDisplay.DisplayPlacement] = [
+    .init(displayID: 10, x: 0, y: 0, width: 2560),
+    .init(displayID: 20, x: -1440, y: 240, width: 1440),
+    .init(displayID: 30, x: 0, y: -1080, width: 1920)
+]
+let restored = BuiltInVirtualDisplay.computeRestoredOrigins(
+    online: [99, 10, 20, 30],
+    previousMain: 10,
+    savedLayout: savedLayout,
+    widths: [99: 2560, 10: 2560, 20: 1440, 30: 1920]
+)
+let restoredMap = Dictionary(uniqueKeysWithValues: restored.map { ($0.0, ($0.1, $0.2)) })
+precondition(restoredMap[10]! == (0, 0))
+precondition(restoredMap[20]! == (-1440, 240))
+precondition(restoredMap[30]! == (0, -1080))
+precondition(restoredMap[99]!.0 >= 2560 && restoredMap[99]!.1 == 0)
+
+// ControllerGrace holds .send across up to 5 transient missing samples, but drops immediately on
+// explicit disconnect, incoming control, or explicit untrusted sample.
+var grace = ControllerGrace()
+for i in 1...ControllerGrace.maxTransientTicks {
+    let d = grace.step(current: .send, rawNext: .idle, rawOutbound: nil, rawIncoming: nil, explicitUntrusted: false)
+    precondition(d == .init(role: .send, inGrace: true) && grace.ticks == i)
+}
+let expired = grace.step(current: .send, rawNext: .idle, rawOutbound: nil, rawIncoming: nil, explicitUntrusted: false)
+precondition(expired == .init(role: .idle, inGrace: false) && grace.ticks == 0)
+precondition(grace.step(current: .send, rawNext: .idle, rawOutbound: false, rawIncoming: nil, explicitUntrusted: false) == .init(role: .idle, inGrace: false))
+precondition(grace.step(current: .send, rawNext: .idle, rawOutbound: nil, rawIncoming: nil, explicitUntrusted: true) == .init(role: .idle, inGrace: false))
+precondition(grace.step(current: .send, rawNext: .receive, rawOutbound: nil, rawIncoming: 1, explicitUntrusted: false) == .init(role: .receive, inGrace: false))
+
+// Standalone inbound safeguard: untrusted or explicit non-1 counts must never be overridden by IOKit assertion
+let sid = UUID()
+let nowT = Date().timeIntervalSince1970
+let untrustedSample = ReaderFiles.Sample(session: sid, updated: nowT, trusted: false, controllers: nil, outbound: nil, width: nil, height: nil)
+precondition(!VirtualResize.evaluateStandaloneInbound(sample: untrustedSample, session: sid, now: nowT, allowTransientUnknown: false, hasDisplayAssertion: { true }))
+precondition(!VirtualResize.evaluateStandaloneInbound(sample: untrustedSample, session: sid, now: nowT, allowTransientUnknown: true, hasDisplayAssertion: { true }))
+let twoControllers = ReaderFiles.Sample(session: sid, updated: nowT, trusted: true, controllers: 2, outbound: false, width: nil, height: nil)
+precondition(!VirtualResize.evaluateStandaloneInbound(sample: twoControllers, session: sid, now: nowT, allowTransientUnknown: true, hasDisplayAssertion: { true }))
+let staleTwoControllers = ReaderFiles.Sample(session: sid, updated: nowT - 5, trusted: true, controllers: 2, outbound: false, width: nil, height: nil)
+precondition(!VirtualResize.evaluateStandaloneInbound(sample: staleTwoControllers, session: sid, now: nowT, allowTransientUnknown: true, hasDisplayAssertion: { true }))
+let closedWindow = ReaderFiles.Sample(session: sid, updated: nowT, trusted: true, controllers: nil, outbound: nil, width: nil, height: nil)
+precondition(VirtualResize.evaluateStandaloneInbound(sample: closedWindow, session: sid, now: nowT, allowTransientUnknown: false, hasDisplayAssertion: { true }))
+precondition(!VirtualResize.evaluateStandaloneInbound(sample: closedWindow, session: sid, now: nowT, allowTransientUnknown: false, hasDisplayAssertion: { false }))
+let staleOneController = ReaderFiles.Sample(session: sid, updated: nowT - 5, trusted: true, controllers: 1, outbound: false, width: nil, height: nil)
+precondition(!VirtualResize.evaluateStandaloneInbound(sample: staleOneController, session: sid, now: nowT, allowTransientUnknown: false, hasDisplayAssertion: { true }))
+precondition(VirtualResize.evaluateStandaloneInbound(sample: staleOneController, session: sid, now: nowT, allowTransientUnknown: true, hasDisplayAssertion: { false }))
+precondition(!VirtualResize.evaluateStandaloneInbound(sample: nil, session: sid, now: nowT, allowTransientUnknown: false, hasDisplayAssertion: { true }))
+precondition(VirtualResize.evaluateStandaloneInbound(sample: nil, session: sid, now: nowT, allowTransientUnknown: true, hasDisplayAssertion: { true }))
 print("HiDPI selection, debounce, built-in virtual display and inbound session safeguards passed")
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -148,5 +219,5 @@ with tempfile.TemporaryDirectory() as tmp:
     bridge_obj = Path(tmp) / "VirtualDisplayBridge.o"
     subprocess.run(["clang","-fobjc-arc","-target","arm64-apple-macosx14.0","-c",str(root/"VirtualDisplayBridge.m"),"-o",str(bridge_obj)],check=True)
     binary = Path(tmp) / "test"
-    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),"-framework","IOKit",str(root/"WindowSync.swift"),str(root/"BuiltInVirtualDisplay.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),str(bridge_obj),"-o",str(binary)],check=True)
+    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),"-framework","IOKit",str(root/"WindowSync.swift"),str(root/"ReaderProtocol.swift"),str(root/"BuiltInVirtualDisplay.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),str(bridge_obj),"-o",str(binary)],check=True)
     subprocess.run([str(binary),tmp],check=True)
