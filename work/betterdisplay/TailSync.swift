@@ -60,6 +60,7 @@ final class TailSync: ObservableObject {
     private var filter = ViewportFilter()
     private var sampling = false
     private var missedViewportTicks = 0
+    private var transientIdleTicks = 0
     private var lastResize = -Double.infinity
     private var generation = 0 {
         didSet { pendingViewport = nil; latestMode = nil }
@@ -181,6 +182,7 @@ final class TailSync: ObservableObject {
         builtInSessionStamp = nil
         builtInVirtualActive = false
         unavailableHint = ""
+        transientIdleTicks = 0
         worker.async {
             self.standaloneProbe.reset()
             self.builtInVirtualDisplay.deactivate(forceImmediate: true)
@@ -253,7 +255,12 @@ final class TailSync: ObservableObject {
             let trusted = report?.trusted == true
             let now = ProcessInfo.processInfo.systemUptime
             let status = VirtualResize.direction(self.dir)
-            let incoming = status?.controllers ?? report?.controllers
+            let rawIncoming = status?.controllers ?? report?.controllers
+            // When the controlled Mac's UU window is closed/hidden or AX stalls briefly,
+            // UURemoteServer still holds PreventUserIdleDisplaySleep ("UURemote Disable Display Sleep").
+            // Explicit AX counts (0 or >1) always take precedence over the assertion fallback.
+            let assertionInbound = self.standalone && rawIncoming == nil && VirtualResize.uuInboundDisplayAssertion()
+            let incoming = rawIncoming ?? (assertionInbound ? 1 : nil)
             let snapshot = FileManager.default.fileExists(atPath:self.dir.appendingPathComponent("session.json").path)
             let guardActive = VirtualResize.active(self.dir)
             let detectedNames = (trusted ? report?.windows : nil).map(UUViewerMatcher.uniqueNames(in:)) ?? []
@@ -282,7 +289,7 @@ final class TailSync: ObservableObject {
                 }
                 self.builtInAttemptedAt = -Double.infinity
                 self.builtInIdleTicks = 0
-            } else if incoming == 1 && trusted {
+            } else if incoming == 1 && (trusted || assertionInbound) {
                 self.builtInIdleTicks = 0
                 if betterDisplayInstalled {
                     // BetterDisplay is installed: always use BetterDisplay, never hijack or create CGVirtualDisplay.
@@ -334,7 +341,7 @@ final class TailSync: ObservableObject {
                 installed = false
                 active = false
                 if self.builtInVirtualDisplay.isActive {
-                    let transientUnknown = trusted && incoming == nil && !hasRemoteWindow && !betterDisplayInstalled
+                    let transientUnknown = (trusted || assertionInbound) && incoming == nil && !hasRemoteWindow && !betterDisplayInstalled
                     if transientUnknown && self.builtInIdleTicks < 10 {
                         self.builtInIdleTicks += 1
                     } else {
@@ -349,13 +356,25 @@ final class TailSync: ObservableObject {
             }
 
             let builtInSnap = self.builtInVirtualDisplay.snapshot
-            let next = SyncRole.resolve(incoming: incoming,
-                outgoing: hasRemoteWindow || (status?.outbound ?? report?.outbound) == true,
+            let rawOutbound = status?.outbound ?? report?.outbound
+            let rawNext = SyncRole.resolve(incoming: incoming,
+                outgoing: hasRemoteWindow || rawOutbound == true,
                 pending: snapshot || status?.phase == "connecting" || status?.phase == "restoring",
                 active: active, installed: installed)
             DispatchQueue.main.async {
                 self.probing = false
                 guard version == self.generation, self.enabled else { return }
+                // Avoid briefly flashing "等待 UU 连接" when the controller viewer toolbar auto-hides
+                // or WindowReader misses a single sample tick; explicit disconnect (rawOutbound == false
+                // or rawIncoming == 0) still transitions immediately.
+                let next: SyncRole
+                if rawNext == .idle && self.role == .send && rawOutbound != false && rawIncoming == nil && self.transientIdleTicks < 5 {
+                    self.transientIdleTicks += 1
+                    next = self.role
+                } else {
+                    self.transientIdleTicks = 0
+                    next = rawNext
+                }
                 if self.detectedWindows != detectedNames { self.detectedWindows = detectedNames }
                 if self.readerOutdated != outdated { self.readerOutdated = outdated }
                 if self.unavailableHint != hint { self.unavailableHint = hint }
@@ -373,8 +392,8 @@ final class TailSync: ObservableObject {
                 } else {
                     self.builtInSessionStamp = nil
                 }
-                self.needsPermission = !trusted && (next == .send || next == .idle)
-                if !trusted {
+                self.needsPermission = !trusted && !assertionInbound && (next == .send || next == .idle)
+                if !trusted && !assertionInbound {
                     self.pendingViewport = nil
                     self.filter = ViewportFilter()
                     self.flight.cancel()
@@ -479,24 +498,27 @@ final class TailSync: ObservableObject {
             let readerSession = reader.currentSession
             let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
             let standaloneInbound: (_ allowTransientUnknown: Bool) -> Bool = { allowTransientUnknown in
-                guard let readerSession,
-                      let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL) else { return false }
-                let now = Date().timeIntervalSince1970
-                let fresh = sample.valid(for: readerSession, at: now)
-                if fresh {
-                    guard sample.trusted else { return false }
-                    if let controllers = sample.controllers { return controllers == 1 }
-                    return allowTransientUnknown
+                if let readerSession,
+                   let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL) {
+                    let now = Date().timeIntervalSince1970
+                    if sample.valid(for: readerSession, at: now), sample.trusted {
+                        if let controllers = sample.controllers { return controllers == 1 }
+                        return allowTransientUnknown || VirtualResize.uuInboundDisplayAssertion()
+                    }
+                    if allowTransientUnknown,
+                       sample.session == readerSession,
+                       sample.trusted,
+                       (0...8).contains(now - sample.updated),
+                       sample.controllers == nil || sample.controllers == 1 {
+                        return true
+                    }
+                    // If explicit non-1 count was just seen, refuse even if assertion lingers briefly.
+                    if sample.session == readerSession, sample.trusted, (0...8).contains(now - sample.updated),
+                       let controllers = sample.controllers, controllers != 1 {
+                        return false
+                    }
                 }
-                // During a 4-5s BetterDisplay rebuild, WindowReader's AX query can momentarily stall
-                // slightly past 3s; tolerate up to 8s only while waiting for rebuild/mode confirmation,
-                // as long as the last sample was trusted and single-controller.
-                guard allowTransientUnknown,
-                      sample.session == readerSession,
-                      sample.trusted,
-                      (0...8).contains(now - sample.updated),
-                      sample.controllers == nil || sample.controllers == 1 else { return false }
-                return true
+                return VirtualResize.uuInboundDisplayAssertion()
             }
             if let snap = builtInVirtualDisplay.snapshot {
                 let stamp = builtInSessionStamp ?? Date()

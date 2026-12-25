@@ -148,5 +148,5 @@ with tempfile.TemporaryDirectory() as tmp:
     bridge_obj = Path(tmp) / "VirtualDisplayBridge.o"
     subprocess.run(["clang","-fobjc-arc","-target","arm64-apple-macosx14.0","-c",str(root/"VirtualDisplayBridge.m"),"-o",str(bridge_obj)],check=True)
     binary = Path(tmp) / "test"
-    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),str(root/"WindowSync.swift"),str(root/"BuiltInVirtualDisplay.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),str(bridge_obj),"-o",str(binary)],check=True)
+    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),"-framework","IOKit",str(root/"WindowSync.swift"),str(root/"BuiltInVirtualDisplay.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),str(bridge_obj),"-o",str(binary)],check=True)
     subprocess.run([str(binary),tmp],check=True)

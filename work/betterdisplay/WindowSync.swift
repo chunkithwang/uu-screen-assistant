@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import IOKit.pwr_mgt
 
 struct Viewport: Equatable, Hashable, Codable {
     let width: Int
@@ -325,6 +326,25 @@ enum VirtualResize {
         return status.permits(now: Date().timeIntervalSince1970)
     }
 
+    static func uuInboundDisplayAssertion() -> Bool {
+        var raw: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
+              let dict = raw?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return false }
+        for (_, list) in dict {
+            for item in list {
+                let proc = item["Process Name"] as? String ?? ""
+                let type = item["AssertType"] as? String ?? ""
+                let name = item["AssertName"] as? String ?? ""
+                if proc.contains("UURemoteServer")
+                    && type == "PreventUserIdleDisplaySleep"
+                    && name.contains("UURemote Disable Display Sleep") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     static func onlyVirtual(_ id: CGDirectDisplayID, settings: DisplaySettings = .local) -> Bool {
         var count: UInt32 = 0
         return CGGetOnlineDisplayList(0, nil, &count) == .success && count == 1
@@ -558,8 +578,9 @@ enum VirtualResize {
                 if confirmed == 2 {
                     if rebuilt {
                         // After a virtual screen rebuild, UURemoteServer's SCStream stops with
-                        // frameStatus=7 and takes ~1.5-2.5s to re-attach to the new display ID.
-                        Thread.sleep(forTimeInterval: 0.9)
+                        // frameStatus=7 and the controller UU client needs ~2-2.5s to re-attach
+                        // and refit adaptive scaling (clearing temporary 4-sided black borders).
+                        Thread.sleep(forTimeInterval: 1.4)
                     }
                     resolved(target)
                     return label
