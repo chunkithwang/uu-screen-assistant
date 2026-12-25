@@ -15,7 +15,11 @@ go build -tags ts_omit_logtail -trimpath -mod=readonly -ldflags='-s -w' -o "$dst
 codesign --force --sign "${CODESIGN_IDENTITY:--}" "$dst/Helpers/TailBridge"
 {
   echo "Go $(go version)"
-  cat "$(go env GOROOT)/LICENSE"
+  if [[ -f "$(go env GOROOT)/LICENSE" ]]; then
+    cat "$(go env GOROOT)/LICENSE"
+  elif [[ -f "$(go env GOROOT)/../LICENSE" ]]; then
+    cat "$(go env GOROOT)/../LICENSE"
+  fi
   go list -mod=readonly -deps -tags ts_omit_logtail -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Path}} {{.Module.Version}}|{{.Module.Dir}}{{end}}{{end}}' . |
     sort -u | while IFS='|' read -r module root; do
       [[ -n "$root" ]] || continue

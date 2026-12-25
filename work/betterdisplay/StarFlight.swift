@@ -144,73 +144,167 @@ final class FlightOverlay {
     private var ending: Double?
     private var target: CGWindowID = 0
     private var lastCheck = 0.0
+    private var missedChecks = 0
     var showing: Bool { panel != nil }
 
-    // Match the focused viewer, using public window geometry only. CG coordinates
-    // have a top-left origin on the primary screen, including negative origins.
-    private func region(for size: Viewport) -> (CGWindowID,CGRect)? {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.bundleIdentifier == "com.netease.uuremote",
-              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]],
-              let w = windows.first(where: {
-                  ($0[kCGWindowOwnerPID as String] as? Int32) == app.processIdentifier &&
-                  ($0[kCGWindowLayer as String] as? Int) == 0
-              }),
-              let id = w[kCGWindowNumber as String] as? CGWindowID,
-              let raw = w[kCGWindowBounds as String] as? [String:Any],
-              let rect = CGRect(dictionaryRepresentation:raw as CFDictionary),
-              Int(rect.width) == size.width, [0,40].contains(Int(rect.height)-size.height)
+    // Match the target UU viewer window using public window geometry only.
+    // Supports multiple UU windows and side-by-side layouts while never drawing
+    // over an occluding window in front of the matched viewer.
+    private func region(for size: Viewport, preferWindowID: CGWindowID = 0) -> (CGWindowID, CGRect)? {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote").first,
+              !app.isHidden,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         else { return nil }
-        return (id,CGRect(x:rect.minX,y:CGDisplayBounds(CGMainDisplayID()).height-rect.maxY,
-                          width:CGFloat(size.width),height:CGFloat(size.height)))
+
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+
+        var matchedIndex: Int?
+        var matchedID: CGWindowID = 0
+        var matchedRect: CGRect = .zero
+        var matchedExact = false
+
+        for (index, w) in windows.enumerated() {
+            guard (w[kCGWindowOwnerPID as String] as? Int32) == app.processIdentifier,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let id = w[kCGWindowNumber as String] as? CGWindowID,
+                  let raw = w[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: raw as CFDictionary)
+            else { continue }
+
+            let rw = Int(rect.width.rounded())
+            let rh = Int(rect.height.rounded())
+            let dw = abs(rw - size.width)
+            let dh = rh - size.height
+            let exact = dw == 0 && (dh == 0 || dh == 40)
+            let close = dw <= 2 && (abs(dh) <= 2 || abs(dh - 40) <= 2)
+            guard exact || close else { continue }
+
+            if preferWindowID != 0 && id == preferWindowID {
+                matchedIndex = index; matchedID = id; matchedRect = rect; break
+            }
+            if matchedIndex == nil || (exact && !matchedExact) {
+                matchedIndex = index; matchedID = id; matchedRect = rect; matchedExact = exact
+                if preferWindowID == 0 && exact { break }
+            }
+        }
+
+        guard let idx = matchedIndex else { return nil }
+
+        // Check whether any substantial layer-0 window sits in front of and covers this viewer.
+        let viewerArea = max(1.0, matchedRect.width * matchedRect.height)
+        for other in windows[..<idx] {
+            guard (other[kCGWindowLayer as String] as? Int) == 0,
+                  let owner = other[kCGWindowOwnerPID as String] as? Int32,
+                  owner != myPID,
+                  let raw = other[kCGWindowBounds as String] as? [String: Any],
+                  let otherRect = CGRect(dictionaryRepresentation: raw as CFDictionary),
+                  otherRect.width >= 40, otherRect.height >= 40
+            else { continue }
+            let overlap = otherRect.intersection(matchedRect)
+            if !overlap.isNull && (overlap.width * overlap.height) > viewerArea * 0.05 {
+                return nil
+            }
+        }
+
+        let overlayHeight = CGFloat(min(size.height, Int(matchedRect.height.rounded())))
+        let overlayRect = CGRect(
+            x: matchedRect.minX,
+            y: mainHeight - matchedRect.maxY,
+            width: matchedRect.width,
+            height: overlayHeight
+        )
+        return (matchedID, overlayRect)
     }
 
     func show(_ size: Viewport) {
         cancel()
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              let (id,rect) = region(for:size),
-              let view = FlightView(flightFrame:NSRect(origin:.zero,size:rect.size)) else { return }
-        let w = NSPanel(contentRect:rect,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+              let (id, rect) = region(for: size),
+              let view = FlightView(flightFrame: NSRect(origin: .zero, size: rect.size)) else { return }
+        let w = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
         w.ignoresMouseEvents = true
         w.hasShadow = false
         w.hidesOnDeactivate = false
-        w.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle,.transient]
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
         w.level = .normal
         w.contentView = view
         w.alphaValue = 0
         w.orderFrontRegardless()
-        panel = w; target = id; began = CACurrentMediaTime(); lastCheck = began; ending = nil
-        let t = Timer(timeInterval:1.0/60,repeats:true) { [weak self] _ in self?.step(size) }
-        ticking = t; RunLoop.main.add(t,forMode:.common)
+        panel = w; target = id; began = CACurrentMediaTime(); lastCheck = began; ending = nil; missedChecks = 0
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.step(size) }
+        ticking = t; RunLoop.main.add(t, forMode: .common)
     }
+
     private func step(_ size: Viewport) {
         guard let panel else { return }
         let now = CACurrentMediaTime()
-        if now-began > 2.15 { cancel(); return }
-        if now-lastCheck > 0.06 {
-            guard let (id,rect) = region(for:size),id==target else { cancel(); return }
-            if panel.frame != rect { panel.setFrame(rect,display:false) }
+        let deadline = ending ?? (began + 5.0)
+        if now >= deadline { cancel(); return }
+        if now - lastCheck > 0.06 {
+            if let (id, rect) = region(for: size, preferWindowID: target), id == target {
+                missedChecks = 0
+                if panel.frame != rect { panel.setFrame(rect, display: false) }
+            } else {
+                missedChecks += 1
+                if missedChecks >= 3 { cancel(); return }
+            }
             lastCheck = now
         }
-        let alpha = min(1,(now-began)/0.075,((ending ?? (began+2.15))-now)/0.18)
-        if alpha <= 0 { cancel() } else { panel.alphaValue = alpha }
+        let fadeIn = min(1.0, (now - began) / 0.09)
+        let fadeOut = min(1.0, (deadline - now) / 0.22)
+        let alpha = max(0.0, min(fadeIn, fadeOut))
+        if alpha <= 0 && now > began + 0.09 { cancel() } else { panel.alphaValue = alpha }
     }
-    func finish() { if showing { ending = CACurrentMediaTime()+0.22 } }
+
+    func finish() {
+        guard showing else { return }
+        let now = CACurrentMediaTime()
+        let targetEnd = max(began + 0.65, now + 0.24)
+        if let existing = ending {
+            ending = min(existing, targetEnd)
+        } else {
+            ending = targetEnd
+        }
+    }
+
     func cancel() {
         ticking?.invalidate(); ticking = nil
         (panel?.contentView as? FlightView)?.isPaused = true
         panel?.orderOut(nil); panel = nil
+        missedChecks = 0
     }
 }
 
 struct FlightPreview: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        if let view = FlightView(flightFrame:NSRect(x:0,y:0,width:420,height:236)) { return view }
-        return NSTextField(labelWithString:"当前设备无法使用 Metal 预览")
+    var replayToken: Int = 0
+
+    final class Coordinator {
+        var lastReplayToken = 0
     }
-    func updateNSView(_ view: NSView, context: Context) {}
-    static func dismantleNSView(_ view:NSView, coordinator:()) {
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        context.coordinator.lastReplayToken = replayToken
+        if let view = FlightView(flightFrame: NSRect(x: 0, y: 0, width: 420, height: 236)) {
+            return view
+        }
+        let fallback = NSTextField(labelWithString: "当前设备无法使用 Metal 预览")
+        fallback.alignment = .center
+        return fallback
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        guard context.coordinator.lastReplayToken != replayToken else { return }
+        context.coordinator.lastReplayToken = replayToken
+        if let flightView = view as? FlightView {
+            flightView.start = CACurrentMediaTime()
+        }
+    }
+
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
         (view as? FlightView)?.isPaused = true
     }
 }

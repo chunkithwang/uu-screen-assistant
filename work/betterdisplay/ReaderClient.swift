@@ -52,6 +52,29 @@ enum ReaderInstall {
         try fm.moveItem(at:app,to:target)
         return id
     }
+
+    // Explicit user-triggered upgrade replaces the installed reader with the bundled copy.
+    static func replace(in dir:URL, archive:URL) throws -> Data {
+        let fm = FileManager.default
+        let target = dir.appendingPathComponent(ReaderFiles.appName)
+        try fm.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let tmp = dir.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at:tmp,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer { try? fm.removeItem(at:tmp) }
+        let extraction = Process()
+        extraction.executableURL = URL(fileURLWithPath:"/usr/bin/ditto")
+        extraction.arguments = ["-x","-k",archive.path,tmp.path]
+        try extraction.run()
+        extraction.waitUntilExit()
+        guard extraction.terminationStatus == 0 else { throw Problem.invalid }
+        let app = tmp.appendingPathComponent(ReaderFiles.appName)
+        let id = try identity(of:app)
+        if fm.fileExists(atPath:target.path) {
+            try fm.removeItem(at:target)
+        }
+        try fm.moveItem(at:app,to:target)
+        return id
+    }
 }
 
 // Accessed on the main queue. Launch Services gives the separate app its
@@ -135,5 +158,21 @@ final class ReaderClient {
         }
         session = nil
         message = ""
+    }
+
+    func upgrade() {
+        stop()
+        for running in NSRunningApplication.runningApplications(withBundleIdentifier: ReaderFiles.bundleID) {
+            running.terminate()
+        }
+        let archive = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/WindowReader.zip")
+        do {
+            let pin = try ReaderInstall.replace(in: dir, archive: archive)
+            defaults.set(pin, forKey: pinKey)
+            start(consent: true)
+        } catch {
+            stop()
+            message = error.localizedDescription
+        }
     }
 }

@@ -45,7 +45,32 @@ let bad = ReaderFiles.Sample(session:uuid,updated:7,trusted:false,controllers:ni
 check(!bad.valid(for:uuid,at:9))
 let lease = ReaderFiles.Lease(session:uuid,pid:10,updated:7)
 check(lease.current(at:9) && !lease.current(at:15))
-print("Reader install consent, update identity/inode, modified bundle rejection, stale lease and sample validation passed")
+
+// Multi-window device name extraction and paired-device filtering
+check(UUViewerMatcher.extractDeviceName(headerTexts:["显示屏1 (UU Remote Virtual)","Mac mini M4 Pro"]) == "Mac mini M4 Pro")
+check(UUViewerMatcher.extractDeviceName(headerTexts:["超级屏","16F-PC47"]) == "16F-PC47")
+check(UUViewerMatcher.extractDeviceName(headerTexts:["控制中心"],windowTitle:"Fallback Mac") == "Fallback Mac")
+let w1 = ReaderFiles.WindowSample(name:"Mac mini M4 Pro",width:2032,height:1013)
+let w2 = ReaderFiles.WindowSample(name:"16F-PC47",width:1896,height:1028)
+let multi = ReaderFiles.Sample(session:uuid,updated:7,trusted:true,controllers:0,outbound:true,width:nil,height:nil,windows:[w1,w2])
+check(multi.valid(for:uuid,at:9))
+check(UUViewerMatcher.resolve(sample:multi,targetName:"mac mini m4 pro") == .matched(width:2032,height:1013,name:"Mac mini M4 Pro"))
+check(UUViewerMatcher.resolve(sample:multi,targetName:"16F-PC47") == .matched(width:1896,height:1028,name:"16F-PC47"))
+check(UUViewerMatcher.resolve(sample:multi,targetName:"") == .ambiguousMultiple(available:["Mac mini M4 Pro","16F-PC47"]))
+check(UUViewerMatcher.resolve(sample:multi,targetName:"Studio") == .missingTarget(target:"Studio",available:["Mac mini M4 Pro","16F-PC47"]))
+let single = ReaderFiles.Sample(session:uuid,updated:7,trusted:true,controllers:0,outbound:true,width:2032,height:1013,windows:[w1])
+check(UUViewerMatcher.resolve(sample:single,targetName:"") == .matched(width:2032,height:1013,name:"Mac mini M4 Pro"))
+check(UUViewerMatcher.resolve(sample:single,targetName:"16F-PC47") == .missingTarget(target:"16F-PC47",available:["Mac mini M4 Pro"]))
+let dup = ReaderFiles.Sample(session:uuid,updated:7,trusted:true,controllers:0,outbound:true,width:nil,height:nil,windows:[w1,w1])
+check(UUViewerMatcher.resolve(sample:dup,targetName:"Mac mini M4 Pro") == .ambiguousTarget(target:"Mac mini M4 Pro",count:2))
+// Legacy reader without windows field
+check(UUViewerMatcher.resolve(sample:r,targetName:"") == .matched(width:1748,height:1003,name:""))
+check(UUViewerMatcher.resolve(sample:r,targetName:"Mac mini M4 Pro") == .legacyNeedsUpgrade(target:"Mac mini M4 Pro"))
+// Explicit upgrade replaces modified/older reader cleanly
+let upgraded = try ReaderInstall.replace(in:dir,archive:next)
+check(upgraded == newer)
+check((try ReaderInstall.prepare(in:dir,archive:next,pinned:upgraded,consent:false)) == newer)
+print("Reader install consent, update identity/inode, modified bundle rejection, stale lease, sample validation and multi-window matching passed")
 """
 def run(*args):
     subprocess.run(args, check=True)

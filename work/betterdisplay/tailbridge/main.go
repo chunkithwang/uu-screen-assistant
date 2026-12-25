@@ -99,7 +99,7 @@ func readFrame(r io.Reader) (int, int, error) {
 }
 func (b *bridge) receive(c net.Conn, id string) {
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(6 * time.Second))
 	if !b.permitted(id, "receive") {
 		return
 	}
@@ -117,7 +117,7 @@ func (b *bridge) receive(c net.Conn, id string) {
 	if _, err := c.Write([]byte{1}); err != nil || b.replies == nil {
 		return
 	}
-	timer := time.NewTimer(1800 * time.Millisecond)
+	timer := time.NewTimer(3500 * time.Millisecond)
 	defer timer.Stop()
 	started := false
 	for {
@@ -138,6 +138,14 @@ func (b *bridge) receive(c net.Conn, id string) {
 			}
 			if reply.Phase == "begin" && !started && b.permitted(id, "receive") {
 				started = true
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(4500 * time.Millisecond)
 				if _, err := c.Write([]byte{2}); err != nil {
 					return
 				}
@@ -171,7 +179,7 @@ func (b *bridge) send(cmd command) bool {
 		return false
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
 	if b.identify(c.RemoteAddr().String()) != cmd.Peer || !b.permitted(cmd.Peer, "send") {
 		return false
 	}
