@@ -42,6 +42,7 @@ type event struct {
 	State, Login, Name, ID string
 	Peers                  []peer
 	Width, Height          int
+	ModeWidth, ModeHeight  int
 }
 type bridge struct {
 	srv            *tsnet.Server
@@ -128,6 +129,10 @@ func (b *bridge) receive(c net.Conn, id string) {
 				continue
 			}
 			if reply.Phase == "end" {
+				// Optional verified logical mode. Older clients stop after ACK/begin.
+				if valid(reply.Width, reply.Height) && b.permitted(id, "receive") {
+					_, _ = c.Write(append([]byte{3}, frame(reply.Width, reply.Height)[4:]...))
+				}
 				return
 			}
 			if reply.Phase == "begin" && !started && b.permitted(id, "receive") {
@@ -172,15 +177,31 @@ func (b *bridge) send(cmd command) bool {
 	if _, err = c.Write(frame(cmd.Width, cmd.Height)); err != nil {
 		return false
 	}
+	return b.feedback(c, cmd)
+}
+func (b *bridge) feedback(c io.Reader, cmd command) bool {
 	var ack [1]byte
-	_, err = io.ReadFull(c, ack[:])
-	if err != nil || ack[0] != 1 {
+	if _, err := io.ReadFull(c, ack[:]); err != nil || ack[0] != 1 {
 		return false
 	}
-	if _, err = io.ReadFull(c, ack[:]); err == nil && ack[0] == 2 && b.permitted(cmd.Peer, "send") {
-		b.emit(event{Kind: "begin", ID: cmd.Peer, Width: cmd.Width, Height: cmd.Height})
-		_, _ = io.ReadFull(c, ack[:])
-		b.emit(event{Kind: "end", ID: cmd.Peer, Width: cmd.Width, Height: cmd.Height})
+	e := event{ID: cmd.Peer, Request: cmd.Request, Width: cmd.Width, Height: cmd.Height}
+	_, err := io.ReadFull(c, ack[:])
+	if err == nil && ack[0] == 2 && b.permitted(cmd.Peer, "send") {
+		e.Kind = "begin"
+		b.emit(e)
+		_, err = io.ReadFull(c, ack[:])
+		e.Kind = "end"
+		b.emit(e)
+	}
+	if err == nil && ack[0] == 3 {
+		var raw [4]byte
+		if _, err := io.ReadFull(c, raw[:]); err == nil && b.permitted(cmd.Peer, "send") {
+			e.ModeWidth, e.ModeHeight = int(binary.BigEndian.Uint16(raw[:2])), int(binary.BigEndian.Uint16(raw[2:]))
+			if valid(e.ModeWidth, e.ModeHeight) {
+				e.Kind = "mode"
+				b.emit(e)
+			}
+		}
 	}
 	return true
 }
@@ -250,7 +271,7 @@ func (b *bridge) run() {
 			if b.send(cmd) {
 				result = "sent"
 			}
-			b.emit(event{Kind: result, ID: cmd.Peer, Width: cmd.Width, Height: cmd.Height})
+			b.emit(event{Kind: result, ID: cmd.Peer, Request: cmd.Request, Width: cmd.Width, Height: cmd.Height})
 		}
 	}()
 	defer close(pending)

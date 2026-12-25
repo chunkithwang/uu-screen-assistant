@@ -72,14 +72,24 @@ func TestEmbeddedNetwork(t *testing.T) {
 	var events bytes.Buffer
 	a.out = json.NewEncoder(&events)
 	b.replies <- command{Peer: aid, Request: 1, Phase: "begin"}
-	b.replies <- command{Peer: aid, Request: 1, Phase: "end"}
+	b.replies <- command{Peer: aid, Request: 1, Phase: "end", Width: 1920, Height: 1080}
 	go b.serve(l)
-	cmd := command{Peer: bid, Width: 1920, Height: 1080}
+	cmd := command{Peer: bid, Request: 73, Width: 1893, Height: 1028}
 	if !a.send(cmd) {
 		t.Fatal("handshake or size frame failed")
 	}
 	if !strings.Contains(events.String(), `"Kind":"begin"`) || !strings.Contains(events.String(), `"Kind":"end"`) {
 		t.Fatal("transition feedback missing")
+	}
+	var mode event
+	d := json.NewDecoder(&events)
+	for d.Decode(&mode) == nil {
+		if mode.Kind == "mode" {
+			break
+		}
+	}
+	if mode.Kind != "mode" || mode.Request != 73 || mode.ModeWidth != 1920 || mode.ModeHeight != 1080 || mode.Width != 1893 || mode.Height != 1028 {
+		t.Fatal("wrong mode for viewport", mode)
 	}
 	events.Reset()
 	b.mu.Lock()

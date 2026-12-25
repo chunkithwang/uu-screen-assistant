@@ -66,3 +66,25 @@ func TestTransitionFeedback(t *testing.T) {
 		a.Close()
 	}
 }
+
+func TestModeFeedback(t *testing.T) {
+	for _, tc := range []struct {
+		data []byte
+		mode bool
+	}{
+		{[]byte{1}, false}, {[]byte{1, 2}, false}, {[]byte{1, 3, 1}, false},
+		{[]byte{1, 3, 0, 0, 0, 0}, false}, {[]byte{1, 3, 7, 128, 4, 56}, true}, {[]byte{1, 2, 3, 7, 128, 4, 56}, true},
+	} {
+		var out bytes.Buffer
+		b := bridge{role: "send", selected: "p", addresses: map[string]string{"p": "100.64.0.1"}, out: json.NewEncoder(&out)}
+		if !b.feedback(bytes.NewReader(tc.data), command{Peer: "p", Request: 3, Width: 1893, Height: 1028}) {
+			t.Fatal("missing ack")
+		}
+		if bytes.Contains(out.Bytes(), []byte(`"Kind":"mode"`)) != tc.mode {
+			t.Fatal(tc.data)
+		}
+		if bytes.Contains(out.Bytes(), []byte(`"Kind":"begin"`)) != bytes.Contains(out.Bytes(), []byte(`"Kind":"end"`)) {
+			t.Fatal("overlay left open")
+		}
+	}
+}

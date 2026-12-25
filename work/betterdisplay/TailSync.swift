@@ -13,6 +13,7 @@ private struct BridgeEvent: Decodable {
     let Request: UInt64
     let Peers: [TailPeer]?
     let Width, Height: Int
+    let ModeWidth, ModeHeight: Int?
 }
 
 final class TailSync: ObservableObject {
@@ -22,7 +23,18 @@ final class TailSync: ObservableObject {
     private var input: FileHandle?
     private var timer: Timer?
     private let flight = FlightOverlay()
-    private var latestViewport: Viewport?
+    private var pendingViewer: UUWindow.Viewer?
+    private var serial: UInt64 = 0
+    private var latestMode: UInt64?
+    private var lastAttempt: UUWindow.Viewer?
+    private var attempts = VirtualResize.Attempts()
+    @Published var autoFit = UserDefaults.standard.object(forKey:"tail.autoFit") as? Bool ?? true {
+        didSet {
+            defaults.set(autoFit,forKey:"tail.autoFit")
+            lastAttempt = nil
+            filter = ViewportFilter()
+        }
+    }
     @Published var effect = UserDefaults.standard.object(forKey:"tail.effect") as? Bool ?? true {
         didSet {
             defaults.set(effect,forKey:"tail.effect")
@@ -32,7 +44,9 @@ final class TailSync: ObservableObject {
     private var filter = ViewportFilter()
     private var sampling = false
     private var lastResize = -Double.infinity
-    private var generation = 0
+    private var generation = 0 {
+        didSet { pendingViewer = nil; lastAttempt = nil; latestMode = nil }
+    }
     private var enabledKey: String { "tail.enabled" }
     let node: String
     let standalone: Bool
@@ -163,7 +177,8 @@ final class TailSync: ObservableObject {
                 self.localDirection = UUConnectionStatus()
                 self.lastDirection = -Double.infinity
             }
-            let viewport = trusted && !snapshot ? UUWindow.viewport() : nil
+            let viewer = trusted && !snapshot ? UUWindow.viewer() : nil
+            let viewport = viewer?.size
             let next = SyncRole.resolve(incoming: status?.controllers ?? self.localDirection.controllers,
                 outgoing: viewport != nil || status?.outbound == true || self.localDirection.outbound == true,
                 pending: snapshot || status?.phase == "connecting" || status?.phase == "restoring",
@@ -172,7 +187,6 @@ final class TailSync: ObservableObject {
                 self.probing = false
                 guard version == self.generation, self.enabled else { return }
                 self.needsPermission = !trusted && (next == .send || self.standalone || status == nil)
-                self.latestViewport = viewport
                 if next != self.role {
                     self.flight.cancel()
                     self.role = next
@@ -184,7 +198,14 @@ final class TailSync: ObservableObject {
                 guard paired, self.connected, self.sending, trusted else { return }
                 if self.effect && viewport != nil { self.worker.async { _ = StarRenderer.shared } }
                 if viewport == nil { self.flight.cancel(); self.activity = "等待一个可识别的 UU 远控窗口" }
-                if let size = self.filter.update(viewport, at: now) { self.write(size) }
+                let dragging = NSEvent.pressedMouseButtons & 1 != 0
+                if dragging || viewer.flatMap({ self.pendingViewer?.matches($0) }) != true { self.pendingViewer = nil }
+                if viewer.flatMap({ self.lastAttempt?.matches($0) }) != true { self.lastAttempt = nil }
+                if let size = self.filter.update(viewport, at: now, dragging:dragging) {
+                    self.serial &+= 1
+                    self.pendingViewer = viewer
+                    self.write(size,request:self.serial)
+                }
             }
         }
     }
@@ -209,13 +230,37 @@ final class TailSync: ObservableObject {
         case "listenFailed": activity = "无法接收，正在重试"
         case "begin":
             let size = Viewport(e.Width,e.Height)
-            if effect && sending && connected && e.ID == selected && size == latestViewport {
+            if effect && sending && connected && e.ID == selected && e.Request == serial && size == pendingViewer?.size && NSEvent.pressedMouseButtons == 0 {
                 flight.show(size)
             }
         case "end":
             if e.ID == selected { flight.finish() }
+        case "mode":
+            guard sending, connected, selected == e.ID, e.Request == serial,
+                  let viewer = pendingViewer, viewer.size == Viewport(e.Width,e.Height),
+                  let w = e.ModeWidth, let h = e.ModeHeight else { return }
+            let mode = Viewport(w,h)
+            guard mode.valid else { return }
+            latestMode = serial
+            activity = "窗口 \(viewer.size.label) · 虚拟屏 \(mode.label)"
+            guard autoFit, !viewer.full, viewer.size.adjustment(for:mode) != nil,
+                  lastAttempt?.matches(viewer) != true else { return }
+            let version = generation
+            // Wait for the transition to fade. Discard late replies after a new drag.
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {
+                guard self.autoFit, self.enabled, self.generation == version, self.serial == e.Request,
+                      self.pendingViewer?.matches(viewer) == true, self.sending, self.connected,
+                      self.selected == e.ID, NSEvent.pressedMouseButtons == 0,
+                      NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.netease.uuremote" else { return }
+                self.lastAttempt = viewer
+                if let fit = UUWindow.fit(viewer,to:mode) {
+                    self.pendingViewer = nil
+                    self.filter.adjusted(to:fit, at:ProcessInfo.processInfo.systemUptime)
+                    self.activity = "窗口贴合 \(fit.label) · 虚拟屏 \(mode.label)"
+                }
+            }
         case "sent", "failed":
-            if sending && connected && e.ID == selected {
+            if sending && connected && e.ID == selected && e.Request == serial && latestMode != serial {
                 activity = e.Kind == "sent" ? "对端已收到窗口尺寸 \(e.Width) × \(e.Height)" : "对端未确认，请检查双方选择和网络访问规则"
             }
         case "size":
@@ -229,7 +274,8 @@ final class TailSync: ObservableObject {
             sampling = true
             let version = generation
             worker.async {
-                let result = VirtualResize.apply(size, in: self.dir) {
+                var measured: Viewport?
+                let result = VirtualResize.apply(size, in:self.dir, attempts:&self.attempts, resolved:{ measured = $0 }) {
                     DispatchQueue.main.sync {
                         guard self.enabled, self.connected, self.generation == version,
                               self.role.wire == "receive", self.selected == e.ID else { return false }
@@ -237,8 +283,12 @@ final class TailSync: ObservableObject {
                         return true
                     }
                 }
+                let confirmed = measured
                 DispatchQueue.main.async {
-                    if self.selected == e.ID { self.write(phase:"end",request:e.Request) }
+                    if self.selected == e.ID {
+                        let valid = version == self.generation && self.connected && self.role.wire == "receive"
+                        self.write(valid ? confirmed : nil, phase:"end",request:e.Request)
+                    }
                     self.sampling = false
                     if version == self.generation && self.connected { self.activity = result }
                 }
@@ -270,6 +320,12 @@ struct SyncSettings: View {
             }
             Text(sync.role == .unavailable ? "本机已被控制。调整虚拟屏需要先安装并配置显示器后台。" : "控制其他电脑时发送窗口宽高。本机被控时，仅在虚拟屏单独在线后调整分辨率。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            LabeledContent {
+                Toggle("自动贴合画面", isOn:$sync.autoFit).labelsHidden().toggleStyle(.switch)
+            } label: {
+                Label("自动贴合画面",systemImage:"aspectratio")
+                Text("松手后微调普通窗口。请在 UU 窗口设置中选「自适应」。").font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Label("星际穿梭过渡",systemImage:"sparkles")
                 Spacer()

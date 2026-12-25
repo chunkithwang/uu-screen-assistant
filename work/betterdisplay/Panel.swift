@@ -349,8 +349,8 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDe
    w.title="UU 屏幕助手";w.minSize=NSSize(width:540,height:540);w.isReleasedWhenClosed=false;w.delegate=self
    if sync.standalone {
     w.minSize=NSSize(width:500,height:360)
-    w.contentView=NSHostingView(rootView:SyncSettings(sync:sync).frame(maxWidth:.infinity,maxHeight:.infinity))
-    w.setContentSize(NSSize(width:510,height:540))
+    w.contentView=NSHostingView(rootView:ScrollView { SyncSettings(sync:sync).frame(maxWidth:.infinity) })
+    w.setContentSize(NSSize(width:520,height:590))
    } else {
     w.contentView=NSHostingView(rootView:MainView(sync:sync,model:model))
    }
