@@ -5,16 +5,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <title>UU 屏幕助手</title>
         <sparkle:bundleIdentifier>local.uudisplay.panel</sparkle:bundleIdentifier>
         <item>
-            <title>1.2.5</title>
-            <pubDate>Fri, 25 Dec 2026 17:28:56 +0800</pubDate>
-            <sparkle:version>8</sparkle:version>
-            <sparkle:shortVersionString>1.2.5</sparkle:shortVersionString>
+            <title>1.2.6</title>
+            <pubDate>Fri, 25 Dec 2026 17:58:41 +0800</pubDate>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>1.2.6</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/chunkithwang/uu-screen-assistant/releases/download/v1.2.5/UU-Screen-Assistant-1.2.5-arm64.zip" length="9454572" type="application/octet-stream" sparkle:edSignature="byyhZQyfxfEIhaLdP3RyGvnKBKx9gTgO/gVmktV/btKX/jnmKmjJdYJM5edwMPfFxMf/cAbUg1tOQkef/e4nDg=="></enclosure>
+            <enclosure url="https://github.com/chunkithwang/uu-screen-assistant/releases/download/v1.2.6/UU-Screen-Assistant-1.2.6-arm64.zip" length="9458373" type="application/octet-stream" sparkle:edSignature="q2u9wDIRv/xeSR0DZfbHw+JAfp4Zu7nhewxUA2tscDiUEppjrywSz5M4Jsoe+3Ab6y48KphnCWKMsOX8jKBCDg=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: dv8jLxkiogcGtBTJO5b6L/7YxQniDetU1Cp7vq0g9w7EusNwxUKGW5R1Nesw9z2H++a+7pZfA5tX48IaAIbmDg==
+edSignature: 9VU6fGR/Z3sof8hjIDbDt3PgZZjK/nn6I6drtRhP0r8FFcaseX43z4JqEV+7eFVoGQkHYH1sgup9/ueXwizmDQ==
 length: 1242
 -->
