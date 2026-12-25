@@ -4,6 +4,9 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parent
+for name in ["WindowSync.swift","TailSync.swift"]:
+    source=(root/name).read_text()
+    assert "AXUIElementSetAttributeValue" not in source and "tail.autoFit" not in source
 tests = """
 import Foundation
 import CoreGraphics
@@ -27,52 +30,52 @@ precondition(Viewport(0,0).best(in:options,current:hd) == nil)
 precondition(Viewport(2294,1290).best(in:options,current:wide) == wide)
 precondition(hd.best(in:[],current:hd) == nil)
 let viewport = Viewport(1893,1028)
-let fitted = Viewport(1828,1028)
-precondition(viewport.best(in:options,current:hd) == hd)
-precondition(viewport.adjustment(for:hd) == fitted)
-precondition(fitted.adjustment(for:hd) == nil)
-precondition(Viewport(1800,1100).adjustment(for:hd) == Viewport(1800,1013))
-precondition(Viewport(1800,1100).best(in:options,current:hd) == hd)
-precondition(Viewport(1921,1080).adjustment(for:hd) == nil)
-precondition(Viewport(2600,900).adjustment(for:hd) == nil)
-precondition(Viewport(0,0).adjustment(for:hd) == nil)
-precondition(Viewport(640,500).adjustment(for:retina) == nil)
-precondition(Viewport(1900,1300).best(in:options,current:hd) == retina)
-let screen = CGRect(x:0,y:0,width:1920,height:1080)
-precondition(UUWindow.managedFrame(screen,visible:screen))
-precondition(UUWindow.managedFrame(CGRect(x:8,y:8,width:948,height:1064),visible:screen))
-precondition(UUWindow.managedFrame(CGRect(x:960,y:540,width:960,height:540),visible:screen))
-precondition(!UUWindow.managedFrame(CGRect(x:12,y:0,width:1893,height:1068),visible:screen))
-let stamp = Date()
-for w in stride(from:800,through:3200,by:23) {
-    for h in stride(from:600,through:2100,by:19) {
-        let view = Viewport(w,h)
-        for cur in [hd,wide,retina] {
-            let modes = [hd,wide,retina]
-            guard let chosen = view.best(in:modes,current:cur), let fit = view.adjustment(for:chosen) else { continue }
-            precondition(fit.width <= w && fit.height <= h)
-            precondition(fit.width == w || fit.height == h)
-            precondition(fit.adjustment(for:chosen) == nil)
-            var feedback = VirtualResize.Attempts()
-            precondition(feedback.allow(view,session:stamp,current:cur))
-            precondition(!feedback.allow(fit,session:stamp,current:chosen))
-            precondition(!feedback.allow(fit,session:stamp,current:chosen))
-        }
-    }
+let screen = Viewport(1293,808)
+let old = [Viewport(5120,2880),wide,retina,hd]
+let defaults = "[[Optional(5120), Optional(2880), Optional(0)], [Optional(2560), Optional(1440), Optional(0)], [Optional(1440), Optional(900), Optional(0)], [Optional(1920), Optional(1080), Optional(0)]]"
+precondition(VirtualModes.parse(defaults) == old)
+precondition(VirtualModes.parse("[[Optional(1828), Optional(1028)]]") == [Viewport(1828,1028)])
+for bad in ["", "[[1234]]", "[[1024,768,60]]","[[0,0]]","[[1920,1080],null]","[]","bad"] {
+    precondition(VirtualModes.parse(bad) == nil)
 }
+precondition(screen.best(in:old,current:hd) == retina)
+precondition(viewport.best(in:old,current:hd) == hd)
+for v in [screen,viewport,Viewport(1748,1003),Viewport(1828,1028)] {
+    precondition(v.desktop == v)
+    let plan = VirtualModes.extending(old,with:v,current:hd,history:nil)!
+    precondition(plan.list == old + [v])
+    precondition(v.best(in:plan.list,current:hd) == v)
+    precondition(VirtualModes.extending(plan.list,with:v,current:hd,history:plan) == nil)
+}
+precondition(VirtualModes.extending([hd],with:screen,current:hd,history:nil) == nil)
+precondition(VirtualModes.extending(old,with:Viewport(9999,2000),current:hd,history:nil) == nil)
+precondition(Viewport(5120,2880).desktop == wide)
+precondition(Viewport(640,400).desktop == Viewport(1024,640))
+precondition(Viewport(0,0).desktop == nil)
+var history = VirtualModes.History(list:old,generated:[])
+for w in 1300...1350 {
+    history = VirtualModes.extending(history.list,with:Viewport(w,820),current:Viewport(1300,820),history:history)!
+    precondition(history.list.starts(with:old) && history.list.contains(Viewport(1300,820)))
+    precondition(history.generated.count <= 16)
+}
+let custom = history.list + [Viewport(1800,988)]
+precondition(VirtualModes.extending(custom,with:screen,current:hd,history:history)?.list == custom+[screen])
+let stamp = Date()
 var attempts = VirtualResize.Attempts()
-precondition(attempts.allow(viewport,session:stamp,current:hd))
-precondition(!attempts.allow(viewport,session:stamp,current:hd))
-precondition(attempts.allow(viewport,session:stamp.addingTimeInterval(1),current:hd))
+precondition(attempts.allow(viewport,session:stamp))
+precondition(!attempts.allow(viewport,session:stamp))
+precondition(attempts.allow(viewport,session:stamp.addingTimeInterval(1)))
+precondition(attempts.canBuild(now:1))
+precondition(!attempts.canBuild(now:2))
+precondition(attempts.canBuild(now:4))
 var drag = ViewportFilter()
 precondition(drag.update(hd,at:0,dragging:true) == nil)
 precondition(drag.update(viewport,at:3,dragging:true) == nil)
 precondition(drag.update(viewport,at:5,dragging:true) == nil)
 precondition(drag.update(viewport,at:5.1) == nil)
 precondition(drag.update(viewport,at:6) == viewport)
-drag.adjusted(to:fitted,at:6.5)
-precondition(drag.update(fitted,at:8) == nil)
-precondition(drag.update(fitted,at:15) == fitted)
+precondition(drag.update(viewport,at:7) == nil)
+precondition(drag.update(viewport,at:15) == viewport)
 var filter = ViewportFilter()
 precondition(filter.update(hd, at:0) == nil)
 precondition(filter.update(wide, at:0.3) == nil)

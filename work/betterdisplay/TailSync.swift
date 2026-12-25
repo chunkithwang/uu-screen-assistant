@@ -23,18 +23,10 @@ final class TailSync: ObservableObject {
     private var input: FileHandle?
     private var timer: Timer?
     private let flight = FlightOverlay()
-    private var pendingViewer: UUWindow.Viewer?
+    private var pendingViewport: Viewport?
     private var serial: UInt64 = 0
     private var latestMode: UInt64?
-    private var lastAttempt: UUWindow.Viewer?
     private var attempts = VirtualResize.Attempts()
-    @Published var autoFit = UserDefaults.standard.object(forKey:"tail.autoFit") as? Bool ?? true {
-        didSet {
-            defaults.set(autoFit,forKey:"tail.autoFit")
-            lastAttempt = nil
-            filter = ViewportFilter()
-        }
-    }
     @Published var effect = UserDefaults.standard.object(forKey:"tail.effect") as? Bool ?? true {
         didSet {
             defaults.set(effect,forKey:"tail.effect")
@@ -45,7 +37,7 @@ final class TailSync: ObservableObject {
     private var sampling = false
     private var lastResize = -Double.infinity
     private var generation = 0 {
-        didSet { pendingViewer = nil; lastAttempt = nil; latestMode = nil }
+        didSet { pendingViewport = nil; latestMode = nil }
     }
     private var enabledKey: String { "tail.enabled" }
     let node: String
@@ -177,8 +169,7 @@ final class TailSync: ObservableObject {
                 self.localDirection = UUConnectionStatus()
                 self.lastDirection = -Double.infinity
             }
-            let viewer = trusted && !snapshot ? UUWindow.viewer() : nil
-            let viewport = viewer?.size
+            let viewport = trusted && !snapshot ? UUWindow.viewport() : nil
             let next = SyncRole.resolve(incoming: status?.controllers ?? self.localDirection.controllers,
                 outgoing: viewport != nil || status?.outbound == true || self.localDirection.outbound == true,
                 pending: snapshot || status?.phase == "connecting" || status?.phase == "restoring",
@@ -199,11 +190,10 @@ final class TailSync: ObservableObject {
                 if self.effect && viewport != nil { self.worker.async { _ = StarRenderer.shared } }
                 if viewport == nil { self.flight.cancel(); self.activity = "等待一个可识别的 UU 远控窗口" }
                 let dragging = NSEvent.pressedMouseButtons & 1 != 0
-                if dragging || viewer.flatMap({ self.pendingViewer?.matches($0) }) != true { self.pendingViewer = nil }
-                if viewer.flatMap({ self.lastAttempt?.matches($0) }) != true { self.lastAttempt = nil }
+                if dragging || viewport != self.pendingViewport { self.pendingViewport = nil }
                 if let size = self.filter.update(viewport, at: now, dragging:dragging) {
                     self.serial &+= 1
-                    self.pendingViewer = viewer
+                    self.pendingViewport = size
                     self.write(size,request:self.serial)
                 }
             }
@@ -230,35 +220,19 @@ final class TailSync: ObservableObject {
         case "listenFailed": activity = "无法接收，正在重试"
         case "begin":
             let size = Viewport(e.Width,e.Height)
-            if effect && sending && connected && e.ID == selected && e.Request == serial && size == pendingViewer?.size && NSEvent.pressedMouseButtons == 0 {
+            if effect && sending && connected && e.ID == selected && e.Request == serial && size == pendingViewport && NSEvent.pressedMouseButtons == 0 {
                 flight.show(size)
             }
         case "end":
             if e.ID == selected { flight.finish() }
         case "mode":
             guard sending, connected, selected == e.ID, e.Request == serial,
-                  let viewer = pendingViewer, viewer.size == Viewport(e.Width,e.Height),
+                  let viewport = pendingViewport, viewport == Viewport(e.Width,e.Height),
                   let w = e.ModeWidth, let h = e.ModeHeight else { return }
             let mode = Viewport(w,h)
             guard mode.valid else { return }
             latestMode = serial
-            activity = "窗口 \(viewer.size.label) · 虚拟屏 \(mode.label)"
-            guard autoFit, !viewer.full, viewer.size.adjustment(for:mode) != nil,
-                  lastAttempt?.matches(viewer) != true else { return }
-            let version = generation
-            // Wait for the transition to fade. Discard late replies after a new drag.
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {
-                guard self.autoFit, self.enabled, self.generation == version, self.serial == e.Request,
-                      self.pendingViewer?.matches(viewer) == true, self.sending, self.connected,
-                      self.selected == e.ID, NSEvent.pressedMouseButtons == 0,
-                      NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.netease.uuremote" else { return }
-                self.lastAttempt = viewer
-                if let fit = UUWindow.fit(viewer,to:mode) {
-                    self.pendingViewer = nil
-                    self.filter.adjusted(to:fit, at:ProcessInfo.processInfo.systemUptime)
-                    self.activity = "窗口贴合 \(fit.label) · 虚拟屏 \(mode.label)"
-                }
-            }
+            activity = "窗口 \(viewport.label) → 虚拟屏 \(mode.label)" + (mode == viewport ? "（精确）" : "（近似）")
         case "sent", "failed":
             if sending && connected && e.ID == selected && e.Request == serial && latestMode != serial {
                 activity = e.Kind == "sent" ? "对端已收到窗口尺寸 \(e.Width) × \(e.Height)" : "对端未确认，请检查双方选择和网络访问规则"
@@ -271,6 +245,7 @@ final class TailSync: ObservableObject {
                 return
             }
             lastResize = now
+            let received = Date().formatted(date:.omitted, time:.standard)
             sampling = true
             let version = generation
             worker.async {
@@ -290,7 +265,7 @@ final class TailSync: ObservableObject {
                         self.write(valid ? confirmed : nil, phase:"end",request:e.Request)
                     }
                     self.sampling = false
-                    if version == self.generation && self.connected { self.activity = result }
+                    if version == self.generation && self.connected { self.activity = "\(result) · \(received) 收到" }
                 }
             }
         default: break
@@ -318,14 +293,8 @@ struct SyncSettings: View {
                 Text(sync.enabled ? sync.role.title : "启用后根据 UU 连接方向切换")
                     .foregroundStyle(.secondary)
             }
-            Text(sync.role == .unavailable ? "本机已被控制。调整虚拟屏需要先安装并配置显示器后台。" : "控制其他电脑时发送窗口宽高。本机被控时，仅在虚拟屏单独在线后调整分辨率。")
+            Text(sync.role == .unavailable ? "本机已被控制。调整虚拟屏需要先安装并配置显示器后台。" : "松开鼠标后，仅调整被控端虚拟屏分辨率，保留控制端 UU 窗口的大小与位置。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            LabeledContent {
-                Toggle("自动贴合画面", isOn:$sync.autoFit).labelsHidden().toggleStyle(.switch)
-            } label: {
-                Label("自动贴合画面",systemImage:"aspectratio")
-                Text("松手后微调普通窗口。请在 UU 窗口设置中选「自适应」。").font(.caption).foregroundStyle(.secondary)
-            }
             HStack {
                 Label("星际穿梭过渡",systemImage:"sparkles")
                 Spacer()
@@ -358,6 +327,7 @@ struct SyncSettings: View {
                     Text("请在系统辅助功能中允许「UU 屏幕助手」。").font(.caption)
                 }
                 if !sync.activity.isEmpty { Text(sync.activity).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true) }
+
             }
             Text("两端登录同一 Tailscale 网络，核对节点名并互选。关闭同步会断开内置节点，保留登录。退出助手后同步停止。").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if sync.enabled && sync.login == nil {

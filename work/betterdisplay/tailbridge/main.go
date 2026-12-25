@@ -129,9 +129,10 @@ func (b *bridge) receive(c net.Conn, id string) {
 				continue
 			}
 			if reply.Phase == "end" {
-				// Optional verified logical mode. Older clients stop after ACK/begin.
+				// Code 3 triggered local window writes on 1.2.1/1.2.2.
+				// Use 4 for display-only feedback; legacy senders ignore it.
 				if valid(reply.Width, reply.Height) && b.permitted(id, "receive") {
-					_, _ = c.Write(append([]byte{3}, frame(reply.Width, reply.Height)[4:]...))
+					_, _ = c.Write(append([]byte{4}, frame(reply.Width, reply.Height)[4:]...))
 				}
 				return
 			}
@@ -193,7 +194,7 @@ func (b *bridge) feedback(c io.Reader, cmd command) bool {
 		e.Kind = "end"
 		b.emit(e)
 	}
-	if err == nil && ack[0] == 3 {
+	if err == nil && (ack[0] == 3 || ack[0] == 4) {
 		var raw [4]byte
 		if _, err := io.ReadFull(c, raw[:]); err == nil && b.permitted(cmd.Peer, "send") {
 			e.ModeWidth, e.ModeHeight = int(binary.BigEndian.Uint16(raw[:2])), int(binary.BigEndian.Uint16(raw[2:]))

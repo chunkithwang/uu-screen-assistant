@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net"
 	"testing"
 )
@@ -85,6 +86,31 @@ func TestModeFeedback(t *testing.T) {
 		}
 		if bytes.Contains(out.Bytes(), []byte(`"Kind":"begin"`)) != bytes.Contains(out.Bytes(), []byte(`"Kind":"end"`)) {
 			t.Fatal("overlay left open")
+		}
+	}
+}
+
+// The old controller changes the UU window on byte 3. This receiver must
+// never send it, with or without a transition.
+func TestReportNeverRequestsLegacyWindowResize(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		a, c := net.Pipe()
+		b := bridge{role: "receive", selected: "p", addresses: map[string]string{"p": "100.64.0.1"}, out: json.NewEncoder(io.Discard), replies: make(chan command, 2)}
+		if change {
+			b.replies <- command{Peer: "p", Request: 1, Phase: "begin"}
+		}
+		b.replies <- command{Peer: "p", Request: 1, Phase: "end", Width: 1293, Height: 808}
+		go b.receive(c, "p")
+		a.Write(frame(1293, 808))
+		data, err := io.ReadAll(a)
+		a.Close()
+		expect := []byte{1}
+		if change {
+			expect = append(expect, 2)
+		}
+		expect = append(expect, 4, 5, 13, 3, 40)
+		if err != nil || !bytes.Equal(data, expect) {
+			t.Fatal("unsafe reply", data, err)
 		}
 	}
 }
