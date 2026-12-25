@@ -240,7 +240,7 @@ final class FlightOverlay {
     private func step(_ size: Viewport) {
         guard let panel else { return }
         let now = CACurrentMediaTime()
-        let deadline = ending ?? (began + 6.0)
+        let deadline = ending ?? (began + 10.0)
         if now >= deadline { cancel(); return }
         if now - lastCheck > 0.06 {
             if let (id, rect) = region(for: size, preferWindowID: target), id == target {

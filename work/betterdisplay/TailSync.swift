@@ -480,11 +480,23 @@ final class TailSync: ObservableObject {
             let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
             let standaloneInbound: (_ allowTransientUnknown: Bool) -> Bool = { allowTransientUnknown in
                 guard let readerSession,
-                      let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL),
-                      sample.valid(for: readerSession, at: Date().timeIntervalSince1970),
-                      sample.trusted else { return false }
-                if let controllers = sample.controllers { return controllers == 1 }
-                return allowTransientUnknown
+                      let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL) else { return false }
+                let now = Date().timeIntervalSince1970
+                let fresh = sample.valid(for: readerSession, at: now)
+                if fresh {
+                    guard sample.trusted else { return false }
+                    if let controllers = sample.controllers { return controllers == 1 }
+                    return allowTransientUnknown
+                }
+                // During a 4-5s BetterDisplay rebuild, WindowReader's AX query can momentarily stall
+                // slightly past 3s; tolerate up to 8s only while waiting for rebuild/mode confirmation,
+                // as long as the last sample was trusted and single-controller.
+                guard allowTransientUnknown,
+                      sample.session == readerSession,
+                      sample.trusted,
+                      (0...8).contains(now - sample.updated),
+                      sample.controllers == nil || sample.controllers == 1 else { return false }
+                return true
             }
             if let snap = builtInVirtualDisplay.snapshot {
                 let stamp = builtInSessionStamp ?? Date()

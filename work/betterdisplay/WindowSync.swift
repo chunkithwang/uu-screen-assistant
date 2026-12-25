@@ -102,8 +102,8 @@ enum VirtualModes {
         FileManager.default.isExecutableFile(atPath: betterDisplayPath)
     }
 
-    private static func command(_ operation: String, _ arg: String, tag: String) -> String? {
-        runCLI([operation, "-type=VirtualScreen", "-tagID=" + tag, arg])
+    private static func command(_ operation: String, _ arg: String, tag: String, timeoutSeconds: TimeInterval = 3) -> String? {
+        runCLI([operation, "-type=VirtualScreen", "-tagID=" + tag, arg], timeoutSeconds: timeoutSeconds)
     }
 
     static func runCLI(_ arguments: [String], timeoutSeconds: TimeInterval = 3) -> String? {
@@ -156,7 +156,7 @@ enum VirtualModes {
             let listArg = "-resolutionList=" + encode(next.list)
             let tag = settings.virtualTag
             DispatchQueue.global(qos: .userInitiated).async {
-                let ok = command("set", listArg, tag: tag) != nil
+                let ok = command("set", listArg, tag: tag, timeoutSeconds: 10) != nil
                 state.finish(ok: ok)
             }
             return state
@@ -164,7 +164,7 @@ enum VirtualModes {
         func apply() {
             // The authoritative result is the newly enumerated CoreGraphics
             // mode, not a successful CLI return code.
-            guard command("set","-resolutionList="+encode(next.list), tag: settings.virtualTag) != nil else { return }
+            guard command("set","-resolutionList="+encode(next.list), tag: settings.virtualTag, timeoutSeconds: 10) != nil else { return }
             record()
         }
     }
@@ -499,10 +499,12 @@ enum VirtualResize {
                     guard begin() else { attempts.lastDeferred(); return waiting }
                     let applyState = plan.applyAsync()
                     // The transient WindowServer/UU fallback display must never receive mode writes.
-                    // Poll at 50ms concurrently with the BetterDisplay CLI so we switch off its default
-                    // 2560x1440 as soon as the rebuilt display appears, before UURemoteServer captures it.
+                    // Poll at 50ms concurrently with the BetterDisplay CLI (up to 8s, since BetterDisplay
+                    // virtual screen rebuilds can take 4-5s on some machines) so we switch off its default
+                    // 2560x1440 as soon as the rebuilt display appears.
+                    let originalID = id
                     var ready = 0
-                    for _ in 0..<84 {
+                    for tick in 0..<160 {
                         Thread.sleep(forTimeInterval:0.05)
                         guard isPermitted(true) else { return waiting }
                         let candidate = CGMainDisplayID()
@@ -513,7 +515,8 @@ enum VirtualResize {
                         let available = hidpi(candidate)
                         guard available.contains(where:{ points($0) == desired }) else {
                             ready = 0
-                            if applyState.failed { break }
+                            // Only bail early if the CLI explicitly failed AND the display never rebuilt.
+                            if applyState.failed && candidate == originalID && tick >= 20 { break }
                             continue
                         }
                         ready = candidate == id ? ready+1 : 1
