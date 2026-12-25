@@ -42,3 +42,8 @@
 !/script/package-release.sh
 !/appcast.xml
 !/work/betterdisplay/StarFlight.swift
+!/work/betterdisplay/WindowReader.swift
+!/work/betterdisplay/ReaderClient.swift
+!/work/betterdisplay/ReaderProtocol.swift
+!/work/betterdisplay/Reader.Info.plist
+!/work/betterdisplay/build-reader.sh

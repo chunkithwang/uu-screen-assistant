@@ -273,6 +273,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDe
  lazy var model=Model()
  var statusItem:NSStatusItem!
  var window:NSWindow?
+ func applicationWillTerminate(_ notification:Notification) { sync.finishReader() }
  func applicationDidFinishLaunching(_ notification:Notification) {
   signal(SIGPIPE,SIG_IGN)
   if !CommandLine.arguments.contains("--verify-sync") { updates.startUpdater() }

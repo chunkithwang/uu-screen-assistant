@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import ApplicationServices
 
 struct TailPeer: Decodable, Identifiable {
     let ID: String
@@ -47,8 +46,10 @@ final class TailSync: ObservableObject {
     @Published private(set) var enabled = false
     @Published private(set) var role = SyncRole.idle
     private var probing = false
-    private var localDirection = UUConnectionStatus()
-    private var lastDirection = -Double.infinity
+    private let reader = ReaderClient()
+    @Published private(set) var readerMessage = ""
+    var readerConfigured: Bool { reader.configured && reader.installed }
+    func finishReader() { reader.stop() }
     private var sending: Bool { role == .send }
     @Published private(set) var selected: String
     @Published private(set) var peers: [TailPeer] = []
@@ -77,7 +78,9 @@ final class TailSync: ObservableObject {
         write()
     }
     func authorize() {
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        guard enabled else { return }
+        reader.start(consent:true)
+        readerMessage = reader.message
     }
     private func write(_ size: Viewport? = nil, logout: Bool = false, phase: String = "", request: UInt64 = 0) {
         guard let input, process?.isRunning == true else { return }
@@ -100,6 +103,8 @@ final class TailSync: ObservableObject {
         timer?.invalidate(); timer = nil
         try? input?.close(); input = nil
         login = nil; peers = []; activity = ""; state = "未启用"
+        reader.stop()
+        readerMessage = ""
         needsPermission = false; role = .idle
         if let child = process {
             DispatchQueue.main.asyncAfter(deadline: .now()+5) {
@@ -119,6 +124,7 @@ final class TailSync: ObservableObject {
         process = child; input = up.fileHandleForWriting
         defaults.set(true, forKey: enabledKey)
         enabled = true; state = "正在连接…"
+        reader.start()
         filter = ViewportFilter()
         write()
         sample()
@@ -156,28 +162,31 @@ final class TailSync: ObservableObject {
         probing = true
         let version = generation
         let paired = connected
+        let report = reader.read()
+        if readerMessage != reader.message { readerMessage = reader.message }
         worker.async {
-            let trusted = AXIsProcessTrusted()
+            let trusted = report?.trusted == true
             let now = ProcessInfo.processInfo.systemUptime
             let status = VirtualResize.direction(self.dir)
             let snapshot = FileManager.default.fileExists(atPath:self.dir.appendingPathComponent("session.json").path)
             let active = VirtualResize.active(self.dir)
-            if status == nil && trusted && now-self.lastDirection >= 2 {
-                self.localDirection = UUWindow.direction()
-                self.lastDirection = now
-            } else if status != nil || !trusted {
-                self.localDirection = UUConnectionStatus()
-                self.lastDirection = -Double.infinity
-            }
-            let viewport = trusted && !snapshot ? UUWindow.viewport() : nil
-            let next = SyncRole.resolve(incoming: status?.controllers ?? self.localDirection.controllers,
-                outgoing: viewport != nil || status?.outbound == true || self.localDirection.outbound == true,
+            let viewport: Viewport? = {
+                guard trusted, !snapshot, let w = report?.width, let h = report?.height else { return nil }
+                return Viewport(w,h)
+            }()
+            let next = SyncRole.resolve(incoming: status?.controllers ?? report?.controllers,
+                outgoing: viewport != nil || (status?.outbound ?? report?.outbound) == true,
                 pending: snapshot || status?.phase == "connecting" || status?.phase == "restoring",
                 active: active, installed: !self.standalone)
             DispatchQueue.main.async {
                 self.probing = false
                 guard version == self.generation, self.enabled else { return }
-                self.needsPermission = !trusted && (next == .send || self.standalone || status == nil)
+                self.needsPermission = !trusted && (next == .send || next == .idle)
+                if !trusted {
+                    self.pendingViewport = nil
+                    self.filter = ViewportFilter()
+                    self.flight.cancel()
+                }
                 if next != self.role {
                     self.flight.cancel()
                     self.role = next
@@ -323,8 +332,17 @@ struct SyncSettings: View {
                     }
                 }
                 if sync.needsPermission {
-                    Button("允许读取 UU 窗口尺寸…") { sync.authorize() }
-                    Text("请在系统辅助功能中允许「UU 屏幕助手」。").font(.caption)
+                    VStack(alignment:.leading,spacing:6) {
+                        HStack {
+                            Label("控制端窗口读取",systemImage:"macwindow")
+                            Spacer()
+                            Button(sync.readerConfigured ? "打开辅助功能…" : "启用窗口读取器…") { sync.authorize() }
+                        }
+                        Text(sync.readerMessage.isEmpty ? "仅控制其他电脑时需要。首次启用会安装独立读取器，之后主助手更新会保留它。" : sync.readerMessage)
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    }
+                } else if sync.readerMessage == "已授权" {
+                    Label("窗口读取器已授权",systemImage:"checkmark.circle").font(.caption).foregroundStyle(.secondary)
                 }
                 if !sync.activity.isEmpty { Text(sync.activity).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true) }
 

@@ -8,7 +8,7 @@ macOS 菜单栏应用，为网易 UU 远程提供显示器切换和窗口分辨�
 
 1. 将 ZIP 中的「UU 屏幕助手」解压到应用程序文件夹后打开。当前公开构建使用本机临时签名，未经过 Apple Developer ID 公证。首次打开可能被 macOS 拦截，可选择从源码自行构建。
 2. 在两台 Mac 打开「窗口同步」。每台电脑在浏览器中分别授权内置 Tailscale，加入同一网络。无需另外安装 Tailscale 客户端。
-3. 核对两边的节点名，在「配对设备」中互选。按系统提示给需要读取 UU 窗口的助手授予辅助功能权限。
+3. 核对两边的节点名，在「配对设备」中互选。在控制端点「启用窗口读取器…」，按系统提示授予「UU 窗口读取器」辅助功能权限。
 4. 建立 UU 远程会话。应用自动识别哪一台正在控制、哪一台正在被控。首次配对仍由用户确认，切换远程目标时也请核对所选设备。
 
 仅发送窗口尺寸时，安装面板应用即可。**需要控制实体屏和调整被控端虚拟屏的 Mac，还需要以下后台服务及 BetterDisplay 配置。** ZIP 不会代装后台服务或自动断开实体屏。
@@ -22,6 +22,14 @@ macOS 菜单栏应用，为网易 UU 远程提供显示器切换和窗口分辨�
 | 没有连接 | 停止收发，保留配对 |
 
 同步依赖简体中文 UU 界面。普通窗口扣除 40 点工具栏，全屏按完整窗口计算，计时器隐藏或多个远控窗口可能导致读取失败。
+### 控制端的辅助功能权限
+
+1.2.4 起，控制端由「UU 窗口读取器」独立读取 UU 远控窗口。升级旧版后，在控制端的「窗口同步」中启用它，再到「系统设置 → 隐私与安全性 → 辅助功能」打开「UU 窗口读取器」的开关。若系统没有列出它，点「打开辅助功能…」可在访达定位读取器，再将它拖进权限列表。只用作被控端时，保留原有 UUDisplayGuard 授权即可。
+
+读取器固定安装在 `~/Library/Application Support/UUDisplayGuard/WindowReader/UU 窗口读取器.app`。主助手更新时，已安装的读取器会保持原样。启动时助手校验签名和首次安装的代码身份。若读取器本身被移除、替换，或系统重置授权，可能需要重新设置。发布包使用临时签名，相关限制见 [Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)。
+
+读取器只检查 UU 界面，不向窗口写入内容。它通过当前用户私有的本地文件传递授权状态、连接方向、控制设备数量和画面宽高，不保存窗口文本或屏幕图像。关闭同步或退出助手后，读取器会停止。要移除它，先关闭同步，再撤销其授权并移除上面的独立应用。旧版「UU 屏幕助手」的辅助功能开关可关闭，不影响独立的 UUDisplayGuard。
+
 ### 被控端动态分辨率
 
 从 1.2.3 起，助手仅读取控制端 UU 窗口，保留其大小与位置。拖动结束并稳定约一秒后，被控端按画面区宽高设置虚拟屏的逻辑分辨率。虚拟屏 2× HiDPI 的实际像素宽高为逻辑宽高的两倍。被控端升级后，1.2.1 和 1.2.2 控制端不会再收到触发本地改窗的旧回执。
@@ -47,7 +55,7 @@ for test in work/betterdisplay/test-*.py; do python3 "$test" || exit; done
 (cd work/betterdisplay/tailbridge && go test -tags ts_omit_logtail,integration -run TestEmbeddedNetwork .)
 ```
 
-首次构建会下载锁定版本的 Go 模块及经过 SHA-256 校验的 Sparkle 框架。生成的 Panel.app 是面板，UUDisplayGuard.app 是辅助功能探测器。两个应用都在 work/betterdisplay 下。可使用 `./script/build_and_run.sh --verify` 验证后台启动。本机开发可在构建前设置 `CODESIGN_IDENTITY` 保持签名身份稳定，更新后请检查辅助功能权限。
+首次构建会下载锁定版本的 Go 模块及经过 SHA-256 校验的 Sparkle 框架。生成的 Panel.app 是面板，内含首次安装用的 WindowReader.zip。UUDisplayGuard.app 是被控端辅助功能探测器。两个应用都在 work/betterdisplay 下。可使用 `./script/build_and_run.sh --verify` 验证后台启动。本机开发可在构建前设置 `CODESIGN_IDENTITY` 保持签名身份稳定，更新后请检查辅助功能权限。
 
 ## 被控端部署
 

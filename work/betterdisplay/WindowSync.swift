@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -54,67 +53,6 @@ struct ViewportFilter {
         delivered = size
         return size
     }
-}
-
-enum UUWindow {
-    private static func attr(_ e: AXUIElement, _ key: String) -> AnyObject? {
-        var v: AnyObject?
-        return AXUIElementCopyAttributeValue(e, key as CFString, &v) == .success ? v : nil
-    }
-
-    static func direction() -> UUConnectionStatus {
-        var status = UUConnectionStatus()
-        guard AXIsProcessTrusted(),
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote").first else { return status }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.25)
-        guard let windows = attr(root, kAXWindowsAttribute) as? [AXUIElement] else { return status }
-        for window in windows {
-            var texts: [String] = []
-            var remaining = 1000
-            func collect(_ el: AXUIElement, _ depth: Int) {
-                guard depth < 18, remaining > 0 else { return }
-                remaining -= 1
-                if attr(el,kAXRoleAttribute) as? String == kAXStaticTextRole,
-                   let t = attr(el,kAXValueAttribute) as? String { texts.append(t) }
-                for child in attr(el,kAXChildrenAttribute) as? [AXUIElement] ?? [] { collect(child,depth+1) }
-            }
-            collect(window,0)
-            status.observe(window: texts)
-        }
-        return status
-    }
-
-    static func viewport() -> Viewport? {
-        guard AXIsProcessTrusted(),
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote").first,
-              !app.isHidden else { return nil }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.25)
-        guard let windows = attr(root, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
-        var candidates: [Viewport] = []
-        for w in windows {
-            guard attr(w, kAXMinimizedAttribute) as? Bool != true,
-                  let value = attr(w, kAXSizeAttribute), CFGetTypeID(value) == AXValueGetTypeID(),
-                  let children = attr(w, kAXChildrenAttribute) as? [AXUIElement] else { continue }
-            var size = CGSize.zero
-            guard AXValueGetValue(value as! AXValue, .cgSize, &size), size.width >= 640 else { continue }
-            let full = attr(w, "AXFullScreen") as? Bool == true
-            // The UU device list has a split group. Only the remote viewer has
-            // a session timer and media controls in the top strip.
-            let roles = children.map { attr($0, kAXRoleAttribute) as? String ?? "" }
-            guard !roles.contains(kAXSplitGroupRole), roles.filter({ $0 == kAXImageRole }).count >= 2 else { continue }
-            let timer = zip(children, roles).contains { item, role in
-                guard role == kAXStaticTextRole, let text = attr(item, kAXValueAttribute) as? String else { return false }
-                return text.range(of: #"^\d{1,3}:\d{2}:\d{2}$"#, options: .regularExpression) != nil
-            }
-            guard timer else { continue }
-            let viewport = Viewport(Int(size.width), Int(size.height) - (full ? 0 : 40))
-            if viewport.valid { candidates.append(viewport) }
-        }
-        return candidates.count == 1 ? candidates.first : nil
-    }
-
 }
 
 // BetterDisplay changes the display ID when it rebuilds a virtual screen.
