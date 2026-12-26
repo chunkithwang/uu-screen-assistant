@@ -70,11 +70,11 @@ enum UUWindow {
 
     static func viewports() -> [ReaderFiles.WindowSample] {
         guard AXIsProcessTrusted(),
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote").first,
-              !app.isHidden else {
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote").first else {
             cachedNamesByWindowID.removeAll()
             return []
         }
+        guard !app.isHidden else { return [] }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.25)
         guard let windows = attr(root, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
@@ -145,7 +145,11 @@ enum UUWindow {
         }
 
         if !fullscreenPending.isEmpty {
-            let knownNames = candidates.map(\.name).filter { !$0.isEmpty }
+            let cachedFullscreenNames = fullscreenPending.compactMap { entry -> String? in
+                guard entry.wid != 0, let name = cachedNamesByWindowID[entry.wid], !name.isEmpty else { return nil }
+                return name
+            }
+            let knownNames = candidates.map(\.name).filter { !$0.isEmpty } + cachedFullscreenNames
             let unnamedCount = fullscreenPending.filter { entry in
                 entry.wid == 0 || (cachedNamesByWindowID[entry.wid]?.isEmpty ?? true)
             }.count
@@ -161,6 +165,9 @@ enum UUWindow {
                     localSelected: mainInfo.localSelected,
                     unnamedFullscreenCount: unnamedCount
                 )
+                if entry.wid != 0 && !resolvedName.isEmpty {
+                    cachedNamesByWindowID[entry.wid] = resolvedName
+                }
                 candidates.append(ReaderFiles.WindowSample(name: resolvedName, width: entry.width, height: entry.height))
             }
         }

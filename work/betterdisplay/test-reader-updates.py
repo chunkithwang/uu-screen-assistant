@@ -66,6 +66,8 @@ check(UUViewerMatcher.resolve(sample:dup,targetName:"Mac mini M4 Pro") == .ambig
 // Fullscreen collapsed viewer fallback name extraction & disambiguation
 let mainItems: [(role: String, value: String, desc: String)] = [
     ("AXStaticText", "我的设备", ""),
+    ("AXStaticText", "在线", ""),
+    ("AXStaticText", "无关标签", ""),
     ("AXImage", "", "icon device macos 20 on"),
     ("AXStaticText", "公司电脑", ""),
     ("AXImage", "", "icon device controlling count "),

@@ -75,8 +75,8 @@ struct BuiltInModeBook: Equatable {
     }
 }
 
-// Manages an in-process CGVirtualDisplay that updates custom HiDPI modes in-place via
-// applySettings: (~25ms, constant displayID, zero ScreenCaptureKit stream interruption).
+// Manages an in-process CGVirtualDisplay for Macs without BetterDisplay, recreating with a fresh
+// displayID on resolution changes so UURemoteServer's SCStream restarts at exact 1:1 HiDPI size.
 final class BuiltInVirtualDisplay {
     static let vendorID: UInt32 = 0x5555      // 21845
     static let modelID: UInt32 = 0x5501       // 21761
@@ -220,13 +220,24 @@ final class BuiltInVirtualDisplay {
         }
     }
 
-    private static func promoteVirtualDisplay(_ target: CGDirectDisplayID, savedLayout: [DisplayPlacement]) -> Bool {
+    private static func promoteVirtualDisplay(
+        _ target: CGDirectDisplayID,
+        savedLayout: [DisplayPlacement],
+        mode: CGDisplayMode? = nil,
+        targetWidthOverride: Int32? = nil
+    ) -> Bool {
         let online = onlineDisplays()
         guard online.contains(target) else { return false }
-        if CGMainDisplayID() == target { return true }
+        if mode == nil && CGMainDisplayID() == target { return true }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
-        let targetWidth = Int32(max(1, CGDisplayBounds(target).width.rounded()))
+        if let mode {
+            guard CGConfigureDisplayWithDisplayMode(config, target, mode, nil) == .success else {
+                CGCancelDisplayConfiguration(config)
+                return false
+            }
+        }
+        let targetWidth = max(1, targetWidthOverride ?? Int32(CGDisplayBounds(target).width.rounded()))
         guard CGConfigureDisplayOrigin(config, target, 0, 0) == .success else {
             CGCancelDisplayConfiguration(config)
             return false
@@ -409,27 +420,26 @@ final class BuiltInVirtualDisplay {
                 return nil
             }
 
-            // Set desired 2x HiDPI mode on the new display before promoting it to main.
-            var modeCfg: CGDisplayConfigRef?
-            if CGBeginDisplayConfiguration(&modeCfg) == .success, let modeCfg {
-                if CGConfigureDisplayWithDisplayMode(modeCfg, newID, mode, nil) == .success {
-                    _ = CGCompleteDisplayConfiguration(modeCfg, .forSession)
-                } else {
-                    CGCancelDisplayConfiguration(modeCfg)
-                }
-            }
-
             let savedLayout: [DisplayPlacement] = {
                 if case .coexist(_, let layout) = currentOrigin { return layout }
                 return []
             }()
-            _ = Self.promoteVirtualDisplay(newID, savedLayout: savedLayout)
+            // Configure target 2x HiDPI mode and promote newID to main in one atomic transaction.
+            _ = Self.promoteVirtualDisplay(
+                newID,
+                savedLayout: savedLayout,
+                mode: mode,
+                targetWidthOverride: Int32(desired.width)
+            )
             for _ in 0..<20 {
                 if isClosed { break }
                 if CGMainDisplayID() == newID { break }
                 Thread.sleep(forTimeInterval: 0.05)
             }
             guard !isClosed else {
+                if case .coexist(let prev, let layout) = currentOrigin {
+                    _ = Self.restoreLayout(previousMain: prev, savedLayout: layout)
+                }
                 UUVirtualDisplayDestroy(newHandle)
                 return nil
             }

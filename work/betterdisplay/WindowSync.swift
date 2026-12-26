@@ -209,6 +209,12 @@ enum VirtualModes {
             _ = group.wait(timeout: .now() + timeout)
         }
 
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
         var failed: Bool {
             lock.lock()
             defer { lock.unlock() }
@@ -250,6 +256,9 @@ enum VirtualModes {
                     state.finish(ok: false)
                     return
                 }
+                if state.isCancelled && p.isRunning {
+                    p.terminate()
+                }
                 let timeout = DispatchWorkItem { if p.isRunning { p.terminate() } }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
                 let data = out.fileHandleForReading.readDataToEndOfFile()
@@ -262,22 +271,11 @@ enum VirtualModes {
             }
             return state
         }
-        func apply() {
-            // The authoritative result is the newly enumerated CoreGraphics
-            // mode, not a successful CLI return code.
-            guard command("set","-resolutionList="+encode(next.list), tag: settings.virtualTag, timeoutSeconds: 10) != nil else { return }
-            record()
-        }
     }
 
     enum PrepareResult {
         case ready(Plan)
         case skipped(String)
-    }
-
-    static func prepare(_ size: Viewport, current: Viewport, dir: URL, settings: DisplaySettings = .local) -> Plan? {
-        if case .ready(let plan) = prepareDetailed(size, current: current, dir: dir, settings: settings) { return plan }
-        return nil
     }
 
     static func prepareRefresh(_ size: Viewport, current: Viewport, dir: URL, settings: DisplaySettings = .local) -> PrepareResult {

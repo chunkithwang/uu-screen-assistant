@@ -1009,7 +1009,7 @@ struct SyncSettings: View {
                         StatusPill(text: "运行中", color: .green, showDot: true)
                     }
                 }
-                Text("未安装 BetterDisplay 时，被控端自动启用内置虚拟屏并原地热更新任意 HiDPI 分辨率，断开后自动恢复")
+                Text("未安装 BetterDisplay 时，被控端自动启用内置虚拟屏并切换任意 2× HiDPI 分辨率，断开后自动恢复")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

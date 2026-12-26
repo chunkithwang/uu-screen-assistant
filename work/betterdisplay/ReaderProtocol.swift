@@ -151,9 +151,9 @@ enum UUViewerMatcher {
                     seenConnectedBanner = true
                 } else if text == "本机" {
                     seenLocalController = true
-                } else if text == "在线" {
+                } else if seenConnectedBanner && text == "在线" {
                     sawOnlineLabel = true
-                } else if sawOnlineLabel && selectedName == nil {
+                } else if sawOnlineLabel {
                     selectedName = text
                     sawOnlineLabel = false
                 }
