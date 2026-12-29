@@ -21,11 +21,16 @@ final class TailSync: ObservableObject {
     private var process: Process?
     private var input: FileHandle?
     private var timer: Timer?
+    private var guardIPhoneTimer: Timer?
     private let flight = FlightOverlay()
     private var pendingViewport: Viewport?
     private var serial: UInt64 = 0
     private var latestMode: UInt64?
     private var attempts = VirtualResize.Attempts()
+    private var activeIPhoneProfile: IPhoneDisplayProfile?
+    private var iPhoneAppliedStamp: Date?
+    private var iPhoneAppliedViewport: Viewport?
+    private var lastIPhoneAttemptAt = -Double.infinity
     private var standaloneProbe = StandaloneVirtualProbe()
     private var standaloneTarget: DisplaySettings?
     private var standaloneSessionStamp: Date?
@@ -81,6 +86,7 @@ final class TailSync: ObservableObject {
     var readerConfigured: Bool { reader.configured && reader.installed }
     func finishReader() { reader.stop() }
     func shutdown() {
+        guardIPhoneTimer?.invalidate(); guardIPhoneTimer = nil
         reader.stop()
         builtInVirtualDisplay.shutdown()
     }
@@ -101,7 +107,125 @@ final class TailSync: ObservableObject {
         peerNames = defaults.dictionary(forKey: "tail.peerNames") as? [String: String] ?? [:]
         node = defaults.string(forKey: "tail.node") ?? "uu-screen-" + UUID().uuidString.lowercased().prefix(8)
         defaults.set(node, forKey: "tail.node")
-        if defaults.bool(forKey: enabledKey) && !CommandLine.arguments.contains("--verify-sync") { start() }
+        if defaults.bool(forKey: enabledKey) && !CommandLine.arguments.contains("--verify-sync") {
+            start()
+        } else {
+            startGuardIPhoneMonitorIfNeeded()
+        }
+    }
+
+    private func startGuardIPhoneMonitorIfNeeded() {
+        guard !enabled, !standalone, !CommandLine.arguments.contains("--verify-sync") else { return }
+        guard guardIPhoneTimer == nil else { return }
+        guardIPhoneTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.pollGuardIPhone()
+        }
+        pollGuardIPhone()
+    }
+
+    private func stopGuardIPhoneMonitor() {
+        guardIPhoneTimer?.invalidate()
+        guardIPhoneTimer = nil
+    }
+
+    private func pollGuardIPhone() {
+        guard !enabled, !standalone, !sampling, !probing else { return }
+        worker.async {
+            let status = VirtualResize.direction(self.dir)
+            let guardActive = VirtualResize.active(self.dir)
+            let profile: IPhoneDisplayProfile? = (guardActive && status?.controllers == 1)
+                ? IPhoneDisplayProfile.match(in: status?.controllerNames ?? [])
+                : nil
+            DispatchQueue.main.async {
+                guard !self.enabled else { return }
+                self.activeIPhoneProfile = profile
+                if let profile {
+                    self.maybeApplyIPhoneProfile(profile)
+                } else if !guardActive {
+                    self.iPhoneAppliedStamp = nil
+                    self.iPhoneAppliedViewport = nil
+                }
+            }
+        }
+    }
+
+    private func makeStandaloneInboundCheck() -> (_ allowTransientUnknown: Bool) -> Bool {
+        let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
+        return { [weak self] allowTransientUnknown in
+            guard let self else { return false }
+            let session = self.reader.currentSession
+            let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL)
+            return VirtualResize.evaluateStandaloneInbound(
+                sample: sample,
+                session: session,
+                now: Date().timeIntervalSince1970,
+                allowTransientUnknown: allowTransientUnknown,
+                hasDisplayAssertion: { VirtualResize.uuInboundDisplayAssertion() }
+            )
+        }
+    }
+
+    private func currentReceiveAuthority() -> (authority: VirtualResize.Authority, sessionStamp: Date)? {
+        let standaloneInbound = makeStandaloneInboundCheck()
+        if let snap = builtInVirtualDisplay.snapshot {
+            let stamp = builtInSessionStamp ?? Date()
+            return (
+                .builtInVirtual(
+                    manager: builtInVirtualDisplay,
+                    snapshot: snap,
+                    sessionStamp: stamp,
+                    guardDir: standalone ? nil : dir,
+                    isInbound: standalone ? standaloneInbound : { _ in VirtualResize.active(self.dir) }
+                ),
+                stamp
+            )
+        }
+        if standalone {
+            guard let target = standaloneTarget, let stamp = standaloneSessionStamp else { return nil }
+            return (.standaloneVirtual(settings: target, sessionStamp: stamp, isInbound: standaloneInbound), stamp)
+        }
+        guard let stamp = try? dir.appendingPathComponent("session.json")
+            .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return nil }
+        return (.guardService, stamp)
+    }
+
+    private func maybeApplyIPhoneProfile(_ profile: IPhoneDisplayProfile) {
+        guard !sampling else { return }
+        if enabled && role.wire != "receive" { return }
+        guard let resolved = currentReceiveAuthority() else { return }
+        if iPhoneAppliedStamp == resolved.sessionStamp && iPhoneAppliedViewport == profile.viewport {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastIPhoneAttemptAt >= 3 else { return }
+        lastIPhoneAttemptAt = now
+        sampling = true
+        let version = generation
+        let syncEnabled = enabled
+        let authority = resolved.authority
+        let sessionStamp = resolved.sessionStamp
+        worker.async {
+            var measured: Viewport?
+            let result = VirtualResize.apply(
+                profile.viewport,
+                in: self.dir,
+                attempts: &self.attempts,
+                authority: authority,
+                sourceLabel: "已识别 \(profile.model)",
+                resolved: { measured = $0 }
+            )
+            let confirmed = measured
+            DispatchQueue.main.async {
+                self.sampling = false
+                if confirmed != nil {
+                    self.iPhoneAppliedStamp = sessionStamp
+                    self.iPhoneAppliedViewport = profile.viewport
+                }
+                if syncEnabled && version == self.generation && self.role.wire == "receive" {
+                    self.activity = result
+                }
+            }
+        }
     }
     var connected: Bool { selected != "" && peers.contains { $0.id == selected && $0.Online } }
     var selectedPeerName: String { peerName(for: selected) }
@@ -182,6 +306,10 @@ final class TailSync: ObservableObject {
         standaloneSessionStamp = nil
         builtInSessionStamp = nil
         builtInVirtualActive = false
+        activeIPhoneProfile = nil
+        iPhoneAppliedStamp = nil
+        iPhoneAppliedViewport = nil
+        lastIPhoneAttemptAt = -Double.infinity
         unavailableHint = ""
         controllerGrace.reset()
         everTrusted = false
@@ -191,6 +319,7 @@ final class TailSync: ObservableObject {
             self.builtInAttemptedAt = -Double.infinity
             self.builtInIdleTicks = 0
         }
+        startGuardIPhoneMonitorIfNeeded()
         if let child = process {
             DispatchQueue.main.asyncAfter(deadline: .now()+5) {
                 if child.isRunning { child.terminate() }
@@ -206,6 +335,7 @@ final class TailSync: ObservableObject {
         child.standardOutput = down
         child.standardError = FileHandle.nullDevice
         do { try child.run() } catch { state = "无法启动内置模块，请检查应用是否完整"; return }
+        stopGuardIPhoneMonitor()
         process = child; input = up.fileHandleForWriting
         defaults.set(true, forKey: enabledKey)
         enabled = true; state = "正在连接…"
@@ -370,6 +500,14 @@ final class TailSync: ObservableObject {
             }
 
             let builtInSnap = self.builtInVirtualDisplay.snapshot
+            let controllerNames: [String] = {
+                if let names = status?.controllerNames, !names.isEmpty { return names }
+                if trusted, let names = report?.controllerNames, !names.isEmpty { return names }
+                return []
+            }()
+            let iPhoneProfile: IPhoneDisplayProfile? = (incoming == 1 && active)
+                ? IPhoneDisplayProfile.match(in: controllerNames)
+                : nil
             let rawOutbound = status?.outbound ?? report?.outbound
             let rawNext = SyncRole.resolve(incoming: incoming,
                 outgoing: hasRemoteWindow || rawOutbound == true,
@@ -425,6 +563,13 @@ final class TailSync: ObservableObject {
                     self.activity = ""
                     self.generation += 1
                     self.write()
+                }
+                self.activeIPhoneProfile = iPhoneProfile
+                if let iPhoneProfile, self.role.wire == "receive" {
+                    self.maybeApplyIPhoneProfile(iPhoneProfile)
+                } else if self.role.wire != "receive" {
+                    self.iPhoneAppliedStamp = nil
+                    self.iPhoneAppliedViewport = nil
                 }
                 guard paired, self.connected, self.sending, trusted else { return }
                 if self.effect && viewport != nil { self.worker.async { _ = StarRenderer.shared } }
@@ -510,42 +655,15 @@ final class TailSync: ObservableObject {
         case "size":
             let size = Viewport(e.Width,e.Height)
             let now = ProcessInfo.processInfo.systemUptime
-            guard role.wire == "receive", connected, selected == e.ID, size.valid, now - lastResize >= 1, !sampling else {
+            guard role.wire == "receive", activeIPhoneProfile == nil, connected, selected == e.ID, size.valid, now - lastResize >= 1, !sampling else {
                 if selected == e.ID { write(phase:"end",request:e.Request) }
                 return
             }
-            let authority: VirtualResize.Authority
-            let sampleURL = ReaderFiles.directory.appendingPathComponent("sample.json")
-            let standaloneInbound: (_ allowTransientUnknown: Bool) -> Bool = { [weak self] allowTransientUnknown in
-                guard let self else { return false }
-                let session = self.reader.currentSession
-                let sample = ReaderFiles.load(ReaderFiles.Sample.self, from: sampleURL)
-                return VirtualResize.evaluateStandaloneInbound(
-                    sample: sample,
-                    session: session,
-                    now: Date().timeIntervalSince1970,
-                    allowTransientUnknown: allowTransientUnknown,
-                    hasDisplayAssertion: { VirtualResize.uuInboundDisplayAssertion() }
-                )
+            guard let resolvedAuthority = currentReceiveAuthority() else {
+                if selected == e.ID { write(phase:"end",request:e.Request) }
+                return
             }
-            if let snap = builtInVirtualDisplay.snapshot {
-                let stamp = builtInSessionStamp ?? Date()
-                authority = .builtInVirtual(
-                    manager: builtInVirtualDisplay,
-                    snapshot: snap,
-                    sessionStamp: stamp,
-                    guardDir: standalone ? nil : dir,
-                    isInbound: standalone ? standaloneInbound : { _ in VirtualResize.active(self.dir) }
-                )
-            } else if standalone {
-                guard let target = standaloneTarget, let stamp = standaloneSessionStamp else {
-                    if selected == e.ID { write(phase:"end",request:e.Request) }
-                    return
-                }
-                authority = .standaloneVirtual(settings: target, sessionStamp: stamp, isInbound: standaloneInbound)
-            } else {
-                authority = .guardService
-            }
+            let authority = resolvedAuthority.authority
             lastResize = now
             let received = Date().formatted(date:.omitted, time:.standard)
             sampling = true
@@ -962,7 +1080,7 @@ struct SyncSettings: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("建议更新窗口读取器")
                             .font(.subheadline.weight(.semibold))
-                        Text("当前已安装的「UU 窗口读取器」为旧版，更新后支持全屏远控窗口识别及多窗口按设备名匹配。更新后如系统提示，请在辅助功能中重新勾选。")
+                        Text("当前已安装的「UU 窗口读取器」为旧版，更新后支持全屏远控窗口识别、多窗口按设备名匹配及 iPhone 控制端型号识别。更新后如系统提示，请在辅助功能中重新勾选。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

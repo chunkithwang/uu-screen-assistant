@@ -346,6 +346,9 @@ def publish_status(status, phase):
         data={'updatedAt':time.time(),'trusted':status.get('trusted'),'controllers':status.get('controllers'),
               'outbound':status.get('outbound'),'overlay':status.get('overlay'),'phase':phase,
               'reason': (REASON.read_text().strip() if phase=='paused' and REASON.exists() else None)}
+        names=status.get('controllerNames')
+        if isinstance(names,list) and all(isinstance(x,str) and len(x)<=120 for x in names):
+            data['controllerNames']=names[:16]
         temp=STATUS.with_suffix('.tmp')
         temp.write_text(json.dumps(data)); os.replace(temp,STATUS)
     except Exception:

@@ -6,7 +6,7 @@ enum ReaderFiles {
         .appendingPathComponent("Library/Application Support/UUDisplayGuard/WindowReader", isDirectory: true)
     static let appName = "UU 窗口读取器.app"
     static let bundleID = "local.uudisplay.windowreader"
-    static let currentReaderVersion = 2
+    static let currentReaderVersion = 3
 
     struct Lease: Codable {
         let session: UUID
@@ -34,6 +34,7 @@ enum ReaderFiles {
         let width: Int?
         let height: Int?
         let windows: [WindowSample]?
+        let controllerNames: [String]?
         let readerVersion: Int?
 
         init(
@@ -45,6 +46,7 @@ enum ReaderFiles {
             width: Int?,
             height: Int?,
             windows: [WindowSample]? = nil,
+            controllerNames: [String]? = nil,
             readerVersion: Int? = nil
         ) {
             self.session = session
@@ -55,6 +57,7 @@ enum ReaderFiles {
             self.width = width
             self.height = height
             self.windows = windows
+            self.controllerNames = controllerNames
             self.readerVersion = readerVersion
         }
 
@@ -62,13 +65,18 @@ enum ReaderFiles {
             guard session == id, (0...3).contains(now - updated),
                   (controllers ?? 0) >= 0, (width == nil) == (height == nil) else { return false }
             if !trusted {
-                return controllers == nil && outbound == nil && width == nil && (windows == nil || windows?.isEmpty == true)
+                return controllers == nil && outbound == nil && width == nil
+                    && (windows == nil || windows?.isEmpty == true)
+                    && (controllerNames == nil || controllerNames?.isEmpty == true)
             }
             if let width, let height {
                 guard (640...8192).contains(width) && (360...8192).contains(height) else { return false }
             }
             if let windows {
                 guard windows.count <= 16 && windows.allSatisfy(\.valid) else { return false }
+            }
+            if let controllerNames {
+                guard controllerNames.count <= 16 && controllerNames.allSatisfy({ $0.count <= 120 }) else { return false }
             }
             return true
         }

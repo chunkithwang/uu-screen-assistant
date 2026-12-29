@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parent
-for name in ["WindowSync.swift","TailSync.swift"]:
+for name in ["WindowSync.swift","TailSync.swift","IPhoneDisplayProfile.swift"]:
     source=(root/name).read_text()
     assert "AXUIElementSetAttributeValue" not in source and "tail.autoFit" not in source
 window_sync_source = (root/"WindowSync.swift").read_text()
@@ -225,7 +225,53 @@ precondition(!VirtualResize.evaluateStandaloneInbound(sample: staleOneController
 precondition(VirtualResize.evaluateStandaloneInbound(sample: staleOneController, session: sid, now: nowT, allowTransientUnknown: true, hasDisplayAssertion: { false }))
 precondition(!VirtualResize.evaluateStandaloneInbound(sample: nil, session: sid, now: nowT, allowTransientUnknown: false, hasDisplayAssertion: { true }))
 precondition(VirtualResize.evaluateStandaloneInbound(sample: nil, session: sid, now: nowT, allowTransientUnknown: true, hasDisplayAssertion: { true }))
-print("HiDPI selection, debounce, built-in virtual display and inbound session safeguards passed")
+// Portrait HiDPI support & iPhone model resolution matching
+let iphone16Pro = IPhoneDisplayProfile.match(in: ["iPhone 16 Pro"])!
+precondition(iphone16Pro.model == "iPhone 16 Pro" && iphone16Pro.viewport == Viewport(603, 1311))
+precondition(iphone16Pro.viewport.isPortrait && iphone16Pro.viewport.valid && iphone16Pro.viewport.isVirtualModeRange)
+precondition(iphone16Pro.viewport.desktop == Viewport(603, 1311))
+let portraitPlan = VirtualModes.extending(old, with: iphone16Pro.viewport, current: wide, history: nil)!
+precondition(portraitPlan.list == old + [Viewport(603, 1311)])
+precondition(iphone16Pro.viewport.best(in: portraitPlan.list, current: wide) == Viewport(603, 1311))
+precondition(VirtualModes.refreshing(portraitPlan.list, keeping: Viewport(603, 1311), current: wide, history: portraitPlan) != nil)
+var portraitBook = BuiltInModeBook()
+precondition(portraitBook.include(Viewport(603, 1311), current: wide))
+precondition(!portraitBook.include(Viewport(400, 900), current: wide))
+precondition(!portraitBook.include(Viewport(660, 1500), current: wide))
+
+// Verify key iPhone models, variants, hardware IDs, custom names, and non-iPhone exclusions
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 16 Pro Max")?.viewport == Viewport(660, 1434))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 17 Pro Max")?.viewport == Viewport(660, 1434))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 18 Pro Max")?.viewport == Viewport(660, 1434))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 17")?.viewport == Viewport(603, 1311))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 17 Pro")?.viewport == Viewport(603, 1311))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 18 Pro")?.viewport == Viewport(603, 1311))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone Air")?.viewport == Viewport(630, 1368))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 17 Air")?.viewport == Viewport(630, 1368))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 16 Plus")?.viewport == Viewport(645, 1398))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 16")?.viewport == Viewport(590, 1278))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 16e")?.viewport == Viewport(585, 1266))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 17e")?.viewport == Viewport(585, 1266))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 15 Pro")?.viewport == Viewport(590, 1278))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 15 Pro Max")?.viewport == Viewport(645, 1398))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 14 Plus")?.viewport == Viewport(642, 1389))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 13 mini")?.viewport == Viewport(540, 1170))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone XS Max")?.viewport == Viewport(621, 1344))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone X")?.viewport == Viewport(562, 1218))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone 11")?.viewport == Viewport(540, 1169))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone SE (3rd generation)")?.viewport == Viewport(540, 960))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone Duo")?.viewport == Viewport(700, 1018))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone17,1")?.viewport == Viewport(603, 1311))
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone17,2")?.viewport == Viewport(660, 1434))
+precondition(IPhoneDisplayProfile.match(deviceName: "Chunkit 的 iPhone16ProMax")?.viewport == Viewport(660, 1434))
+precondition(IPhoneDisplayProfile.match(deviceName: "我的 iPhone")?.viewport == IPhoneDisplayProfile.genericFallback.viewport)
+precondition(IPhoneDisplayProfile.match(deviceName: "MacBook Pro") == nil)
+precondition(IPhoneDisplayProfile.match(deviceName: "iPad Pro") == nil)
+precondition(IPhoneDisplayProfile.match(deviceName: "iPhone-Dev-MacBook") == nil)
+precondition(IPhoneDisplayProfile.match(in: ["iPhone 16 Pro", "MacBook Pro"]) == nil)
+precondition(IPhoneDisplayProfile.match(in: []) == nil)
+
+print("HiDPI selection, debounce, built-in virtual display, iPhone portrait matching and inbound session safeguards passed")
 """
 with tempfile.TemporaryDirectory() as tmp:
     script = Path(tmp) / "main.swift"
@@ -233,5 +279,5 @@ with tempfile.TemporaryDirectory() as tmp:
     bridge_obj = Path(tmp) / "VirtualDisplayBridge.o"
     subprocess.run(["clang","-fobjc-arc","-target","arm64-apple-macosx14.0","-c",str(root/"VirtualDisplayBridge.m"),"-o",str(bridge_obj)],check=True)
     binary = Path(tmp) / "test"
-    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),"-framework","IOKit",str(root/"WindowSync.swift"),str(root/"ReaderProtocol.swift"),str(root/"BuiltInVirtualDisplay.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),str(bridge_obj),"-o",str(binary)],check=True)
+    subprocess.run(["swiftc","-module-cache-path",str(root/"cache"),"-framework","IOKit",str(root/"WindowSync.swift"),str(root/"IPhoneDisplayProfile.swift"),str(root/"ReaderProtocol.swift"),str(root/"BuiltInVirtualDisplay.swift"),str(root/"SyncRole.swift"),str(root/"UUConnectionStatus.swift"),str(script),str(bridge_obj),"-o",str(binary)],check=True)
     subprocess.run([str(binary),tmp],check=True)

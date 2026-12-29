@@ -234,12 +234,14 @@ final class WindowReader: NSObject, NSApplicationDelegate {
             width: single?.width,
             height: single?.height,
             windows: windows,
+            controllerNames: trusted ? direction.controllerNames : nil,
             readerVersion: ReaderFiles.currentReaderVersion
         )
         if let old = previous, old.session == sample.session, old.trusted == trusted,
            old.controllers == sample.controllers, old.outbound == sample.outbound,
            old.width == sample.width, old.height == sample.height,
-           old.windows == sample.windows, (0..<1).contains(now - old.updated) { return }
+           old.windows == sample.windows, old.controllerNames == sample.controllerNames,
+           (0..<1).contains(now - old.updated) { return }
         guard self.lease()?.session == lease.session else { return }
         do {
             try ReaderFiles.save(sample, to: directory.appendingPathComponent("sample.json"))

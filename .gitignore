@@ -25,6 +25,7 @@
 !/work/betterdisplay/launch-agents/
 !/work/betterdisplay/test-*.py
 !/work/betterdisplay/WindowSync.swift
+!/work/betterdisplay/IPhoneDisplayProfile.swift
 !/work/betterdisplay/BuiltInVirtualDisplay.swift
 !/work/betterdisplay/VirtualDisplayBridge.m
 !/work/betterdisplay/TailSync.swift

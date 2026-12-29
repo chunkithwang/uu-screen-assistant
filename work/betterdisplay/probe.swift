@@ -28,6 +28,7 @@ enum UUDisplayProbe {
           }
           if let outbound = status.outbound { result["outbound"] = outbound }
           if let n = status.controllers { result["controllers"] = n }
+          if !status.controllerNames.isEmpty { result["controllerNames"] = status.controllerNames }
          }
         }
         if let d = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) { print(s) }

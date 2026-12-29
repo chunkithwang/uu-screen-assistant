@@ -8,13 +8,29 @@ struct Viewport: Equatable, Hashable, Codable {
     let height: Int
     init(_ width: Int, _ height: Int) { self.width = width; self.height = height }
     var label: String { "\(width) × \(height)" }
-    var valid: Bool { (640...8192).contains(width) && (360...8192).contains(height) }
+    var isPortrait: Bool { height > width }
+    var valid: Bool {
+        let minSide = min(width, height)
+        let maxSide = max(width, height)
+        return (360...8192).contains(minSide) && (640...8192).contains(maxSide)
+    }
+    var isVirtualModeRange: Bool {
+        guard valid else { return false }
+        if isPortrait {
+            return (480...1600).contains(width) && (800...1440).contains(height)
+        }
+        return (1024...2560).contains(width) && (640...1600).contains(height)
+    }
 
     // Stay within a usable desktop range, preserving the requested aspect.
     var desktop: Viewport? {
         guard valid else { return nil }
-        let low = max(1024.0 / Double(width), 640.0 / Double(height))
-        let high = min(2560.0 / Double(width), 1600.0 / Double(height))
+        let minW: Double = isPortrait ? 480 : 1024
+        let minH: Double = isPortrait ? 800 : 640
+        let maxW: Double = isPortrait ? 1600 : 2560
+        let maxH: Double = isPortrait ? 1440 : 1600
+        let low = max(minW / Double(width), minH / Double(height))
+        let high = min(maxW / Double(width), maxH / Double(height))
         guard low <= high else { return nil }
         let scale = min(high,max(1,low))
         return Viewport(Int((Double(width)*scale).rounded()),Int((Double(height)*scale).rounded()))
@@ -24,7 +40,13 @@ struct Viewport: Equatable, Hashable, Codable {
     // letterboxing, scale mismatch affects the apparent size of the remote UI.
     func best(in options: [Viewport], current: Viewport) -> Viewport? {
         guard valid else { return nil }
-        let choices = options.filter { $0.width >= 1024 && $0.height >= 640 && $0.valid }
+        let choices = options.filter {
+            guard $0.valid else { return false }
+            if isPortrait {
+                return ($0.isPortrait && $0.width >= 480 && $0.height >= 800) || ($0.width >= 1024 && $0.height >= 640)
+            }
+            return $0.width >= 1024 && $0.height >= 640
+        }
         if choices.contains(self) { return self }
         func score(_ v: Viewport) -> Double {
             let x = log(Double(v.width)/Double(width))
@@ -82,8 +104,7 @@ enum VirtualModes {
     static func extending(_ list: [Viewport], with size: Viewport, current: Viewport,
                           history: History?) -> History? {
         let base = Viewport(2560,1440)
-        guard size.valid, list.contains(base), !list.contains(size),
-              size.width >= 1024, size.height >= 640, size.width <= 2560, size.height <= 1600 else { return nil }
+        guard size.isVirtualModeRange, list.contains(base), !list.contains(size) else { return nil }
         var next = list
         // Preserve auto-generated tracking even if BetterDisplay reorders the resolution list;
         // if entries were manually added or removed, treat every entry as user owned.
@@ -434,6 +455,7 @@ enum VirtualResize {
         let controllers: Int?
         let outbound: Bool?
         let phase: String
+        let controllerNames: [String]?
         func permits(now: Double) -> Bool {
             trusted && controllers == 1 && phase == "active" && (0...6).contains(now - updatedAt)
         }
@@ -549,7 +571,7 @@ enum VirtualResize {
         return CGCompleteDisplayConfiguration(config, .forSession) == .success
     }
 
-    static func apply(_ size: Viewport, in dir: URL, attempts: inout Attempts, authority: Authority = .guardService, resolved: (Viewport) -> Void, beforeChange: () -> Bool = { true }) -> String {
+    static func apply(_ size: Viewport, in dir: URL, attempts: inout Attempts, authority: Authority = .guardService, sourceLabel: String = "窗口", resolved: (Viewport) -> Void, beforeChange: () -> Bool = { true }) -> String {
         let waiting = "等待单台设备通过 UU 连入，且虚拟屏已接管"
         let settings: DisplaySettings?
         let builtInManager: BuiltInVirtualDisplay?
@@ -621,11 +643,17 @@ enum VirtualResize {
 
         var id = activeBuiltInSnapshot?.displayID ?? CGMainDisplayID()
         guard isPermitted(false), displayValid(id), var previous = CGDisplayCopyDisplayMode(id) else { return waiting }
+        let desired = size.desktop ?? size
+        let allowNarrowModes = desired.isPortrait || desired.width < 800
         func points(_ m: CGDisplayMode) -> Viewport { Viewport(m.width, m.height) }
         func hidpi(_ display: CGDirectDisplayID) -> [CGDisplayMode] {
             let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
             let modes = CGDisplayCopyAllDisplayModes(display, opts) as? [CGDisplayMode] ?? []
-            return modes.filter { $0.pixelWidth == 2 * $0.width && $0.pixelHeight == 2 * $0.height && $0.isUsableForDesktopGUI() }
+            return modes.filter {
+                guard $0.pixelWidth == 2 * $0.width && $0.pixelHeight == 2 * $0.height else { return false }
+                if $0.isUsableForDesktopGUI() { return true }
+                return allowNarrowModes && $0.width >= 480 && $0.height >= 800
+            }
         }
         var matches = hidpi(id)
         guard !matches.isEmpty else { return waiting }
@@ -685,7 +713,6 @@ enum VirtualResize {
             plan.record()
             return true
         }
-        let desired = size.desktop ?? size
         var skipReason: String? = nil
         var rebuilt = false
         let modeChanged = points(previous) != desired
@@ -759,11 +786,16 @@ enum VirtualResize {
             }
         }
         guard let target = desired.best(in: matches.map(points), current: points(previous)),
-              let mode = matches.filter({ points($0) == target }).min(by: { abs($0.refreshRate - 60) < abs($1.refreshRate - 60) }) else {
+              let mode = matches.filter({ points($0) == target }).min(by: { a, b in
+                  if a.isUsableForDesktopGUI() != b.isUsableForDesktopGUI() {
+                      return a.isUsableForDesktopGUI()
+                  }
+                  return abs(a.refreshRate - 60) < abs(b.refreshRate - 60)
+              }) else {
             return "没有可用的 HiDPI 模式"
         }
         let reasonSuffix = (target != desired && skipReason != nil) ? " · \(skipReason!)" : ""
-        let label = "窗口 \(size.label) → 虚拟屏 \(target.label) HiDPI" + (target == size ? "（精确）" : "（近似）") + reasonSuffix
+        let label = "\(sourceLabel) \(size.label) → 虚拟屏 \(target.label) HiDPI" + (target == size ? "（精确）" : "（近似）") + reasonSuffix
         func holdForStreamRefitIfRebuilt() {
             guard rebuilt else { return }
             // After a virtual screen rebuild/swap, UURemoteServer's SCStream stops with
@@ -783,7 +815,7 @@ enum VirtualResize {
         // if an exact matching HiDPI mode is already available (e.g. finished rebuilding slightly late).
         if !fresh && target != desired {
             resolved(points(previous))
-            return "窗口 \(size.label) · 保留虚拟屏 \(points(previous).label)，等待窗口尺寸变化"
+            return "\(sourceLabel) \(size.label) · 保留虚拟屏 \(points(previous).label)，等待窗口尺寸变化"
         }
         guard begin() else { return waiting }
         guard setDisplayMode(id, mode: mode) else { return "虚拟屏模式切换失败" }

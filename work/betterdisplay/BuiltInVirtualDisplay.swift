@@ -45,9 +45,7 @@ struct BuiltInModeBook: Equatable {
     var allModes: [Viewport] { Self.baseModes + generated }
 
     mutating func include(_ size: Viewport, current: Viewport?) -> Bool {
-        guard size.valid,
-              size.width >= 1024, size.height >= 640,
-              size.width <= 2560, size.height <= 1600 else { return false }
+        guard size.isVirtualModeRange else { return false }
         if allModes.contains(size) { return false }
         if generated.count >= Self.maxGenerated {
             if let idx = generated.firstIndex(where: { $0 != current }) {
@@ -200,11 +198,13 @@ final class BuiltInVirtualDisplay {
 
     // MARK: - CoreGraphics Helpers
 
-    private static func hidpiModes(for id: CGDirectDisplayID) -> [CGDisplayMode] {
+    private static func hidpiModes(for id: CGDirectDisplayID, includeNarrow: Bool = false) -> [CGDisplayMode] {
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
         let modes = CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode] ?? []
         return modes.filter {
-            $0.pixelWidth == 2 * $0.width && $0.pixelHeight == 2 * $0.height && $0.isUsableForDesktopGUI()
+            guard $0.pixelWidth == 2 * $0.width && $0.pixelHeight == 2 * $0.height else { return false }
+            if $0.isUsableForDesktopGUI() { return true }
+            return includeNarrow && $0.width >= 480 && $0.height >= 800
         }
     }
 
@@ -406,9 +406,14 @@ final class BuiltInVirtualDisplay {
                     return nil
                 }
                 if Self.onlineDisplays().contains(newID) {
-                    let modes = Self.hidpiModes(for: newID)
+                    let modes = Self.hidpiModes(for: newID, includeNarrow: desired.isPortrait || desired.width < 800)
                     if let matched = modes.filter({ $0.width == desired.width && $0.height == desired.height })
-                        .min(by: { abs($0.refreshRate - 60) < abs($1.refreshRate - 60) }) {
+                        .min(by: { a, b in
+                            if a.isUsableForDesktopGUI() != b.isUsableForDesktopGUI() {
+                                return a.isUsableForDesktopGUI()
+                            }
+                            return abs(a.refreshRate - 60) < abs(b.refreshRate - 60)
+                        }) {
                         targetMode = matched
                         break
                     }
