@@ -15,5 +15,5 @@ clang -fobjc-arc -target arm64-apple-macosx14.0 -c VirtualDisplayBridge.m -o cac
 swiftc -target arm64-apple-macosx14.0 -module-cache-path cache -parse-as-library -O -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   Panel.swift ReaderProtocol.swift ReaderClient.swift TailSync.swift WindowSync.swift IPhoneDisplayProfile.swift BuiltInVirtualDisplay.swift StarFlight.swift SyncRole.swift UUConnectionStatus.swift cache/CapsLock.o cache/VirtualDisplayBridge.o -framework IOKit -o Panel.app/Contents/MacOS/UUScreenAssistant
 cp AppIcon.icns Panel.app/Contents/Resources/AppIcon.icns
-codesign --force --sign "${CODESIGN_IDENTITY:--}" Panel.app
+codesign --force --sign "${CODESIGN_IDENTITY:--}" ${CODESIGN_KEYCHAIN:+--keychain "$CODESIGN_KEYCHAIN"} Panel.app
 codesign --verify --deep --strict Panel.app

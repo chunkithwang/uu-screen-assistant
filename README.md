@@ -6,9 +6,9 @@ macOS 菜单栏应用，为网易 UU 远程提供显示器切换和窗口分辨�
 
 ## 快速开始
 
-1. 将 ZIP 中的「UU 屏幕助手」解压到应用程序文件夹后打开。当前公开构建使用本机临时签名，未经过 Apple Developer ID 公证。首次打开可能被 macOS 拦截，可选择从源码自行构建。
+1. 将 ZIP 中的「UU 屏幕助手」解压到应用程序文件夹后打开。公开构建使用自签名证书（1.2.16 及更早版本为临时签名），未经过 Apple Developer ID 公证。首次打开可能被 macOS 拦截，可选择从源码自行构建。
 2. 在两台 Mac 打开「窗口同步」。每台电脑在浏览器中分别授权内置 Tailscale，加入同一网络。无需另外安装 Tailscale 客户端。
-3. 核对两边的节点名，在「配对设备」中互选。在控制端点「启用窗口读取器…」，按系统提示授予「UU 窗口读取器」辅助功能权限。
+3. 核对两边的节点名，在「配对设备」中互选。在控制端点「启用读取器」，按系统提示授予「UU 窗口读取器」辅助功能权限。
 4. 建立 UU 远程会话。应用自动识别哪一台正在控制、哪一台正在被控。首次配对仍由用户确认，切换远程目标时也请核对所选设备。
 
 仅发送窗口尺寸，或在独立被控端自动同步虚拟屏分辨率时，安装面板应用即可。**需要自动断开并恢复实体屏的被控端 Mac，还需要以下后台服务及 BetterDisplay 配置。** ZIP 不会代装后台服务或自动断开实体屏。
@@ -24,9 +24,9 @@ macOS 菜单栏应用，为网易 UU 远程提供显示器切换和窗口分辨�
 同步依赖简体中文 UU 界面。普通窗口扣除 40 点工具栏，全屏按完整窗口计算。同时打开多个 UU 远控窗口时，可在「窗口同步」中为配对设备填写或一键选用 UU 远控窗口显示的设备名称，仅读取匹配的远控窗口；未填写设备名时仅在单个远控窗口下自动同步。计时器隐藏可能导致读取失败。
 ### 控制端的辅助功能权限
 
-1.2.4 起，控制端由「UU 窗口读取器」独立读取 UU 远控窗口。升级旧版后，在控制端的「窗口同步」中启用它，再到「系统设置 → 隐私与安全性 → 辅助功能」打开「UU 窗口读取器」的开关。若系统没有列出它，点「打开辅助功能…」可在访达定位读取器，再将它拖进权限列表。只用作被控端时，保留原有 UUDisplayGuard 授权即可。
+1.2.4 起，控制端由「UU 窗口读取器」独立读取 UU 远控窗口。升级旧版后，在控制端的「窗口同步」中启用它，再到「系统设置 → 隐私与安全性 → 辅助功能」打开「UU 窗口读取器」的开关。若系统没有列出它，点「在访达中显示」定位读取器，再将它拖进权限列表。只用作被控端时，保留原有 UUDisplayGuard 授权即可。
 
-读取器固定安装在 `~/Library/Application Support/UUDisplayGuard/WindowReader/UU 窗口读取器.app`。主助手更新时，已安装的读取器会保持原样；如需从 1.2.4 升级到支持多窗口设备名识别的新版读取器，可在「窗口同步」中点击「更新读取器…」手动替换并按系统提示重新勾选辅助功能权限。启动时助手校验签名和首次安装的代码身份。若读取器本身被移除、替换，或系统重置授权，可能需要重新设置。发布包使用临时签名，相关限制见 [Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)。
+读取器固定安装在 `~/Library/Application Support/UUDisplayGuard/WindowReader/UU 窗口读取器.app`。主助手更新时，已安装的读取器和授权会保持原样，助手重启后自动重新连接。若新旧读取器由同一证书签名，新版会自动替换并保留授权。临时签名的读取器每次构建都会被系统视为新应用，因此只在点击「更新读取器」后替换，并需重新允许一次辅助功能；选择「暂不更新」可继续使用现有版本。启动时助手校验签名和首次安装的代码身份。若读取器本身被移除、替换，或系统重置授权，可能需要重新设置。发布包使用临时签名，相关限制见 [Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)。
 
 读取器只检查 UU 界面，不向窗口写入内容。它通过当前用户私有的本地文件传递授权状态、连接方向、控制设备数量、远控窗口设备名和画面宽高，不保存远程画面内容或屏幕图像。关闭同步或退出助手后，读取器会停止。要移除它，先关闭同步，再撤销其授权并移除上面的独立应用。旧版「UU 屏幕助手」的辅助功能开关可关闭，不影响独立的 UUDisplayGuard。
 
@@ -56,7 +56,7 @@ for test in work/betterdisplay/test-*.py; do python3 "$test" || exit; done
 (cd work/betterdisplay/tailbridge && go test -tags ts_omit_logtail,integration -run TestEmbeddedNetwork .)
 ```
 
-首次构建会下载锁定版本的 Go 模块及经过 SHA-256 校验的 Sparkle 框架。生成的 Panel.app 是面板，内含首次安装用的 WindowReader.zip。UUDisplayGuard.app 是被控端辅助功能探测器。两个应用都在 work/betterdisplay 下。可使用 `./script/build_and_run.sh --verify` 验证后台启动。本机开发可在构建前设置 `CODESIGN_IDENTITY` 保持签名身份稳定，更新后请检查辅助功能权限。
+首次构建会下载锁定版本的 Go 模块及经过 SHA-256 校验的 Sparkle 框架。生成的 Panel.app 是面板，内含首次安装用的 WindowReader.zip。UUDisplayGuard.app 是被控端辅助功能探测器。两个应用都在 work/betterdisplay 下。可使用 `./script/build_and_run.sh --verify` 验证后台启动。构建前设置 `CODESIGN_IDENTITY` 可保持签名身份稳定。`script/build-release.sh` 固定使用项目专用的自签名证书，证书只含通用名称；私钥存放在仓库之外的 `~/.uu-screen-assistant-signing`，需整个文件夹妥善备份，不得公开或提交到仓库，更换证书会让所有用户重新授权。派生版本请换用自己的证书。从临时签名首次换到证书签名时仍需授权一次。
 
 ## 被控端部署
 
@@ -74,5 +74,5 @@ for test in work/betterdisplay/test-*.py; do python3 "$test" || exit; done
 
 - 同步模块使用 [tsnet](https://tailscale.com/docs/features/tsnet)。双方按 Tailscale 节点 ID 校验身份，只交换窗口宽高、虚拟屏实际宽高和切换状态信号。需要放行配对节点之间的 Tailscale IPv4 TCP 42036，无需公网端口映射。登录数据存放在用户的 UUDisplayGuard/Tailnet 目录，请勿分享。
 - 1.2.0 起使用 [Sparkle](https://sparkle-project.org/documentation/) 每天检查一次面板更新，菜单栏也可手动检查。更新需要用户确认，不替换独立部署的后台脚本或探测器。更新清单和 ZIP 均通过 EdDSA 验签。
-- 维护者发布时递增 Panel.Info.plist 中的版本号及构建号，构建后执行 `script/package-release.sh`。该脚本需要登录钥匙串中与公钥匹配的专用密钥。发布对应 GitHub Release 的 ZIP 和原样签名的 appcast.xml。派生版本请换用自己的更新地址、签名密钥和包标识。
+- 维护者发布时递增 Panel.Info.plist 中的版本号及构建号，再执行 `script/package-release.sh`，它会构建、签名并打包。该脚本需要上述签名证书，以及与公钥匹配的更新密钥（优先读取同一文件夹中的 `sparkle-key`，否则使用登录钥匙串）。发布对应 GitHub Release 的 ZIP 和原样签名的 appcast.xml。派生版本请换用自己的更新地址、签名密钥和包标识。
 - 项目代码采用 MIT 许可证。Sparkle、Tailscale 和其他依赖适用各自许可证，随包声明在 Contents/Resources 下。

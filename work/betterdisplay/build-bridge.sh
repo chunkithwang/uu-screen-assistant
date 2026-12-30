@@ -12,7 +12,7 @@ cd tailbridge
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CGO_CFLAGS="-mmacosx-version-min=14.0" CGO_LDFLAGS="-mmacosx-version-min=14.0"
 go build -tags ts_omit_logtail -trimpath -mod=readonly -ldflags='-s -w' -o "$dst/Helpers/TailBridge" .
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "$dst/Helpers/TailBridge"
+codesign --force --sign "${CODESIGN_IDENTITY:--}" ${CODESIGN_KEYCHAIN:+--keychain "$CODESIGN_KEYCHAIN"} "$dst/Helpers/TailBridge"
 {
   echo "Go $(go version)"
   if [[ -f "$(go env GOROOT)/LICENSE" ]]; then

@@ -650,9 +650,13 @@ struct CopyValueButton: View {
     }
 }
 
+final class UpdateAvailability: ObservableObject {
+    @Published var canCheck = false
+}
+
 struct AppFooterView: View {
     let onCheckUpdates: () -> Void
-    let canCheckUpdates: Bool
+    @EnvironmentObject private var updates: UpdateAvailability
 
     private var versionString: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
@@ -667,7 +671,7 @@ struct AppFooterView: View {
             Button("检查更新…", action: onCheckUpdates)
                 .buttonStyle(.link)
                 .font(.caption)
-                .disabled(!canCheckUpdates)
+                .disabled(!updates.canCheck)
         }
         .padding(.horizontal, 4)
         .padding(.top, 6)
@@ -681,7 +685,7 @@ struct MainView: View {
     @ObservedObject var model: Model
     @ObservedObject var nav: NavigationState
     let onCheckUpdates: () -> Void
-    let canCheckUpdates: Bool
+    let onFit: (CGFloat) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -708,38 +712,33 @@ struct MainView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        FittedScroll(onFit: onFit) {
             topNavigationBar
             Divider().opacity(0.6)
-            ScrollView {
-                Group {
-                    switch nav.tab {
-                    case .overview:
-                        OverviewContentView(
-                            model: model,
-                            sync: sync,
-                            onOpenSync: {
-                                withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
-                                    nav.tab = .sync
-                                }
-                            },
-                            onCheckUpdates: onCheckUpdates,
-                            canCheckUpdates: canCheckUpdates
-                        )
-                    case .sync:
-                        VStack(alignment: .leading, spacing: 14) {
-                            SyncSettings(sync: sync, embedded: true, onCheckUpdates: nil, canCheckUpdates: false)
-                            AppFooterView(onCheckUpdates: onCheckUpdates, canCheckUpdates: canCheckUpdates)
-                        }
-                        .padding(18)
+        } content: {
+            Group {
+                switch nav.tab {
+                case .overview:
+                    OverviewContentView(
+                        model: model,
+                        sync: sync,
+                        onOpenSync: {
+                            withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
+                                nav.tab = .sync
+                            }
+                        },
+                        onCheckUpdates: onCheckUpdates
+                    )
+                case .sync:
+                    VStack(alignment: .leading, spacing: 14) {
+                        SyncSettings(sync: sync, embedded: true, onCheckUpdates: nil)
+                        AppFooterView(onCheckUpdates: onCheckUpdates)
                     }
+                    .padding(18)
                 }
-                .frame(maxWidth: 700, alignment: .leading)
-                .frame(maxWidth: .infinity)
             }
+            .frame(maxWidth: 700, alignment: .leading)
         }
-        .frame(minWidth: 540, minHeight: 540)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var topNavigationBar: some View {
@@ -827,7 +826,6 @@ private struct OverviewContentView: View {
     @ObservedObject var sync: TailSync
     let onOpenSync: () -> Void
     let onCheckUpdates: () -> Void
-    let canCheckUpdates: Bool
 
     @State private var showActivity = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -854,7 +852,7 @@ private struct OverviewContentView: View {
             capsLockCard
             systemAndServicesCard
             recentActivityCard
-            AppFooterView(onCheckUpdates: onCheckUpdates, canCheckUpdates: canCheckUpdates)
+            AppFooterView(onCheckUpdates: onCheckUpdates)
         }
         .padding(18)
     }
@@ -908,14 +906,16 @@ private struct OverviewContentView: View {
                     model.action("restore")
                 }
 
-                actionButton(
-                    title: model.busyAction == "resume" ? "正在恢复切换…" : "恢复自动切换",
-                    icon: "arrow.clockwise",
-                    prominent: model.running && model.paused,
-                    loading: model.busyAction == "resume",
-                    disabled: model.busy || !model.paused || !model.running
-                ) {
-                    model.action("resume")
+                if model.paused || model.busyAction == "resume" {
+                    actionButton(
+                        title: model.busyAction == "resume" ? "正在恢复切换…" : "恢复自动切换",
+                        icon: "arrow.clockwise",
+                        prominent: model.running && model.paused,
+                        loading: model.busyAction == "resume",
+                        disabled: model.busy || !model.paused || !model.running
+                    ) {
+                        model.action("resume")
+                    }
                 }
 
                 Spacer(minLength: 0)
@@ -1202,7 +1202,7 @@ private struct SyncQuickBridgeCard: View {
     private var summaryText: String {
         if !sync.enabled { return "未启用 · 开启后可自动同步远程窗口分辨率" }
         if sync.login != nil { return "需要在浏览器登录 Tailscale 网络" }
-        if sync.needsPermission { return "需要授予「UU 窗口读取器」辅助功能权限" }
+        if sync.needsPermission { return "窗口读取器需要处理，点击查看" }
         if sync.connected {
             return sync.activity.isEmpty ? "双方在线 · \(sync.role.title)" : sync.activity
         }
@@ -1344,15 +1344,122 @@ struct DisplayTile: View {
     }
 }
 
+// Reports the height at which everything fits. The scroll view only matters on small screens.
+struct FittedScroll<Header: View, Content: View>: View {
+    let onFit: (CGFloat) -> Void
+    @ViewBuilder let header: Header
+    @ViewBuilder let content: Content
+
+    @State private var headerHeight: CGFloat = 0
+    @State private var contentHeight: CGFloat = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 0) { header }
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { headerHeight = $0; report() }
+            ScrollView {
+                content
+                    .frame(maxWidth: .infinity)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { contentHeight = $0; report() }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func report() {
+        if contentHeight > 0 { onFit(headerHeight + contentHeight) }
+    }
+}
+
+// Keeps the window exactly as tall as its content, up to the height of the screen.
+final class WindowHeightFitter {
+    weak var window: NSWindow?
+    private let minWidth: CGFloat
+    private var wanted: CGFloat = 0
+    private var scheduled = false
+
+    init(minWidth: CGFloat) { self.minWidth = minWidth }
+
+    // As the window's own content view, a hosting view resets the window's size limits.
+    static func contain<Root: View>(_ root: Root) -> NSView {
+        let host = NSHostingView(rootView: root)
+        host.sizingOptions = []
+        let container = NSView(frame: host.frame)
+        host.autoresizingMask = [.width, .height]
+        container.addSubview(host)
+        return container
+    }
+
+    // Grows and shrinks from the top edge, moving up only when the bottom would leave the screen.
+    static func frame(for current: NSRect, height: CGFloat, in visible: NSRect) -> NSRect {
+        var next = current
+        next.size.height = min(height.rounded(.up), visible.height)
+        next.origin.y = min(max(current.maxY - next.height, visible.minY), visible.maxY - next.height)
+        return next
+    }
+
+    func fit(_ height: CGFloat) {
+        wanted = height
+        // The report arrives during layout, so resize afterwards.
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.scheduled = false
+            self?.apply()
+        }
+    }
+
+    func apply() {
+        guard wanted > 0, let window, !window.inLiveResize,
+              let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let chrome = window.frame.height - window.contentLayoutRect.height
+        let next = Self.frame(for: window.frame, height: wanted + chrome, in: visible)
+        window.contentMinSize = NSSize(width: minWidth, height: next.height - chrome)
+        window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: next.height - chrome)
+        guard abs(next.height - window.frame.height) >= 1 else { return }
+        guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            window.setFrame(next, display: true)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            window.animator().setFrame(next, display: true)
+        }
+    }
+}
+
+// Clicking outside a text field ends editing, which AppKit does not do by itself.
+enum FieldEditing {
+    static func endOnOutsideClick() -> Any? {
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            if let window = event.window,
+               let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
+               let field = editor.delegate as? NSView,
+               !field.bounds.contains(field.convert(event.locationInWindow, from: nil)) {
+                DispatchQueue.main.async {
+                    if window.firstResponder === editor { window.makeFirstResponder(nil) }
+                }
+            }
+            return event
+        }
+    }
+}
+
 // MARK: - AppDelegate & Menu Bar
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let sync = TailSync()
     let nav = NavigationState()
     private let updates = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+    private let updateAvailability = UpdateAvailability()
     lazy var model = Model()
     var statusItem: NSStatusItem!
     var window: NSWindow?
+    private var clickMonitor: Any?
+    private var heightFitter: WindowHeightFitter?
     private var statusCancellables = Set<AnyCancellable>()
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1365,6 +1472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             updates.startUpdater()
         }
         installMainMenu()
+        clickMonitor = FieldEditing.endOnOutsideClick()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusBarAppearance()
         let menu = NSMenu()
@@ -1380,6 +1488,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func bindStatusBarUpdates() {
+        updates.updater.publisher(for: \.canCheckForUpdates)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.updateAvailability.canCheck = $0 }
+            .store(in: &statusCancellables)
+
         sync.$state.combineLatest(sync.$enabled)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in self?.updateStatusBarAppearance() }
@@ -1563,43 +1676,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             w.title = "UU 屏幕助手"
             w.titlebarAppearsTransparent = true
             w.backgroundColor = .windowBackgroundColor
-            w.minSize = NSSize(width: 540, height: 540)
+            w.collectionBehavior.insert(.fullScreenNone)
             w.isReleasedWhenClosed = false
             w.delegate = self
 
+            let fitter = WindowHeightFitter(minWidth: sync.standalone ? 500 : 540)
+            fitter.window = w
+            heightFitter = fitter
+            let content: NSView
             if sync.standalone {
-                w.minSize = NSSize(width: 500, height: 420)
-                w.contentView = NSHostingView(
-                    rootView: ScrollView {
-                        SyncSettings(
-                            sync: sync,
-                            embedded: false,
-                            onCheckUpdates: { [weak self] in self?.checkUpdates() },
-                            canCheckUpdates: updates.updater.canCheckForUpdates
-                        )
-                        .frame(maxWidth: 620, alignment: .leading)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .background(Color(nsColor: .windowBackgroundColor))
-                )
                 w.setContentSize(NSSize(width: 540, height: 600))
-            } else {
-                w.contentView = NSHostingView(
-                    rootView: MainView(
+                let root = FittedScroll(onFit: { [weak fitter] in fitter?.fit($0) }) {
+                    EmptyView()
+                } content: {
+                    SyncSettings(
                         sync: sync,
-                        model: model,
-                        nav: nav,
-                        onCheckUpdates: { [weak self] in self?.checkUpdates() },
-                        canCheckUpdates: updates.updater.canCheckForUpdates
+                        embedded: false,
+                        onCheckUpdates: { [weak self] in self?.checkUpdates() }
                     )
+                    .frame(maxWidth: 620, alignment: .leading)
+                }
+                content = WindowHeightFitter.contain(root.environmentObject(updateAvailability))
+            } else {
+                let root = MainView(
+                    sync: sync,
+                    model: model,
+                    nav: nav,
+                    onCheckUpdates: { [weak self] in self?.checkUpdates() },
+                    onFit: { [weak fitter] in fitter?.fit($0) }
                 )
+                content = WindowHeightFitter.contain(root.environmentObject(updateAvailability))
             }
-            w.center()
+            w.contentView = content
+            // Reopen where the user left it, already at the right height.
+            let frameName = sync.standalone ? "sync" : "main"
+            let restored = w.setFrameUsingName(frameName)
+            content.layoutSubtreeIfNeeded()
+            fitter.apply()
+            if !restored { w.center() }
+            w.setFrameAutosaveName(frameName)
             window = w
         }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    func windowDidEndLiveResize(_ notification: Notification) { heightFitter?.apply() }
+    func windowDidChangeScreen(_ notification: Notification) { heightFitter?.apply() }
+    func applicationDidChangeScreenParameters(_ notification: Notification) { heightFitter?.apply() }
 
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }

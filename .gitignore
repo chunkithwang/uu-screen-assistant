@@ -43,6 +43,7 @@
 !/work/betterdisplay/SyncRole.swift
 !/work/betterdisplay/displays.example.json
 !/script/package-release.sh
+!/script/build-release.sh
 !/appcast.xml
 !/work/betterdisplay/StarFlight.swift
 !/work/betterdisplay/WindowReader.swift

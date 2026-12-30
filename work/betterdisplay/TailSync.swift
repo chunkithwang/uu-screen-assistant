@@ -19,6 +19,7 @@ final class TailSync: ObservableObject {
     private let defaults = UserDefaults.standard
     private let worker = DispatchQueue(label: "local.uudisplay.sync", qos: .utility)
     private var process: Process?
+    private var bridgeRetries = 0
     private var input: FileHandle?
     private var timer: Timer?
     private var guardIPhoneTimer: Timer?
@@ -80,11 +81,11 @@ final class TailSync: ObservableObject {
     @Published private(set) var role = SyncRole.idle
     private var probing = false
     private let reader = ReaderClient()
-    @Published private(set) var readerMessage = ""
+    @Published private(set) var readerState = ReaderState.notInstalled
     @Published private(set) var readerOutdated = false
+    @Published private(set) var skippedReaderVersion = UserDefaults.standard.integer(forKey: "reader.skippedVersion")
+    var suggestsReaderUpdate: Bool { readerOutdated && skippedReaderVersion < ReaderFiles.currentReaderVersion }
     @Published private(set) var detectedWindows: [String] = []
-    var readerConfigured: Bool { reader.configured && reader.installed }
-    func finishReader() { reader.stop() }
     func shutdown() {
         guardIPhoneTimer?.invalidate(); guardIPhoneTimer = nil
         reader.stop()
@@ -262,8 +263,14 @@ final class TailSync: ObservableObject {
     }
     func authorize() {
         guard enabled else { return }
-        reader.start(consent:true)
-        readerMessage = reader.message
+        reader.setUp()
+        readerState = reader.state
+    }
+    func openAccessibilitySettings() { reader.openSettings() }
+    func revealReader() { reader.reveal() }
+    func skipReaderUpdate() {
+        skippedReaderVersion = ReaderFiles.currentReaderVersion
+        defaults.set(skippedReaderVersion, forKey: "reader.skippedVersion")
     }
     func upgradeReader() {
         guard enabled else { return }
@@ -274,7 +281,7 @@ final class TailSync: ObservableObject {
         activity = ""
         filter = ViewportFilter()
         reader.upgrade()
-        readerMessage = reader.message
+        readerState = reader.state
     }
     private func write(_ size: Viewport? = nil, logout: Bool = false, phase: String = "", request: UInt64 = 0) {
         guard let input, process?.isRunning == true else { return }
@@ -289,6 +296,7 @@ final class TailSync: ObservableObject {
         state = "正在退出登录…"
     }
     func stop() {
+        bridgeRetries = 0
         flight.cancel()
         defaults.set(false, forKey: enabledKey)
         enabled = false
@@ -298,7 +306,6 @@ final class TailSync: ObservableObject {
         try? input?.close(); input = nil
         login = nil; peers = []; activity = ""; state = "未启用"
         reader.stop()
-        readerMessage = ""
         readerOutdated = false
         detectedWindows = []
         needsPermission = false; role = .idle
@@ -327,23 +334,27 @@ final class TailSync: ObservableObject {
         }
     }
     func start() {
-        guard process == nil, !stopping else { return }
+        guard process == nil, !stopping, launchBridge() else { return }
+        stopGuardIPhoneMonitor()
+        defaults.set(true, forKey: enabledKey)
+        enabled = true; state = "正在连接…"
+        reader.start()
+        readerState = reader.state
+        filter = ViewportFilter()
+        write()
+        sample()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.sample() }
+    }
+    private func launchBridge() -> Bool {
         let child = Process(), up = Pipe(), down = Pipe()
         child.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/TailBridge")
         child.arguments = ["auto", node]
         child.standardInput = up
         child.standardOutput = down
         child.standardError = FileHandle.nullDevice
-        do { try child.run() } catch { state = "无法启动内置模块，请检查应用是否完整"; return }
-        stopGuardIPhoneMonitor()
+        do { try child.run() } catch { state = "无法启动内置模块，请检查应用是否完整"; return false }
         process = child; input = up.fileHandleForWriting
-        defaults.set(true, forKey: enabledKey)
-        enabled = true; state = "正在连接…"
-        reader.start()
-        filter = ViewportFilter()
-        write()
-        sample()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.sample() }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var data = Data()
             let reader = down.fileHandleForReading
@@ -366,16 +377,35 @@ final class TailSync: ObservableObject {
                 guard let self, self.process === child else { return }
                 self.process = nil; self.stopping = false
                 if self.enabled {
+                    if child.terminationStatus == 4 && self.bridgeRetries < 8 {
+                        self.retryBridge()
+                        return
+                    }
                     self.stop()
                     self.state = child.terminationStatus == 4 ? "另一份助手正在使用本机节点" : "连接模块已退出，请重试"
                 }
+            }
+        }
+        return true
+    }
+    // Right after an update the previous assistant's bridge may still hold the node for a few
+    // seconds. Wait for it instead of switching sync off.
+    private func retryBridge() {
+        bridgeRetries += 1
+        try? input?.close(); input = nil
+        state = "正在等待上一个助手退出…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.enabled, self.process == nil else { return }
+            if self.launchBridge() { self.write() } else {
+                self.stop()
+                self.state = "无法启动内置模块，请检查应用是否完整"
             }
         }
     }
     private func sample() {
         guard enabled else { return }
         let report = reader.read()
-        if readerMessage != reader.message { readerMessage = reader.message }
+        if readerState != reader.state { readerState = reader.state }
         guard !probing else { return }
         probing = true
         let version = generation
@@ -549,7 +579,7 @@ final class TailSync: ObservableObject {
                     self.builtInSessionStamp = nil
                 }
                 if !grace.inGrace {
-                    self.needsPermission = !trusted && !assertionInbound && (next == .send || next == .idle)
+                    self.needsPermission = self.readerState.needsAttention && !assertionInbound && (next == .send || next == .idle)
                     if !trusted && !assertionInbound {
                         self.pendingViewport = nil
                         self.filter = ViewportFilter()
@@ -617,6 +647,7 @@ final class TailSync: ObservableObject {
     private func handle(_ e: BridgeEvent) {
         switch e.Kind {
         case "status":
+            bridgeRetries = 0
             let before = connected
             peers = e.Peers ?? []
             if before != connected { flight.cancel(); activity = ""; filter = ViewportFilter(); generation += 1 }
@@ -697,7 +728,6 @@ struct SyncSettings: View {
     @ObservedObject var sync: TailSync
     var embedded: Bool = false
     var onCheckUpdates: (() -> Void)? = nil
-    var canCheckUpdates: Bool = false
 
     @State private var preview = false
     @State private var replayToken = 0
@@ -737,22 +767,19 @@ struct SyncSettings: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
+            if sync.enabled {
+                readerSection
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
             pairingAndRoleCard
 
-            if sync.enabled {
-                permissionSection
-            }
-
-            if sync.standalone && !sync.hasBetterDisplay {
-                builtInVirtualCard
-            }
-
-            starFlightCard
+            optionsCard
 
             footerAndAccountSection
 
             if !embedded, let onCheckUpdates {
-                AppFooterView(onCheckUpdates: onCheckUpdates, canCheckUpdates: canCheckUpdates)
+                AppFooterView(onCheckUpdates: onCheckUpdates)
             }
         }
         .padding(embedded ? 0 : 18)
@@ -760,6 +787,7 @@ struct SyncSettings: View {
         .animation(reduceMotion ? .none : .snappy(duration: 0.22), value: sync.enabled)
         .animation(reduceMotion ? .none : .snappy(duration: 0.22), value: sync.login != nil)
         .animation(reduceMotion ? .none : .snappy(duration: 0.22), value: sync.needsPermission)
+        .animation(reduceMotion ? .none : .snappy(duration: 0.22), value: sync.suggestsReaderUpdate)
         .confirmationDialog("退出 Tailscale 登录？", isPresented: $confirmLogout, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) {
                 sync.logout()
@@ -883,96 +911,8 @@ struct SyncSettings: View {
                     }
 
                     if !sync.selected.isEmpty {
-                        let currentName = sync.peerName(for: sync.selected)
-                        let trimmedName = UUViewerMatcher.normalize(currentName)
-                        let isMatched = !trimmedName.isEmpty && sync.detectedWindows.contains {
-                            $0.localizedCaseInsensitiveCompare(trimmedName) == .orderedSame
-                        }
-
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack(spacing: 8) {
-                                Text("UU 设备名称")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                if isMatched {
-                                    StatusPill(text: "已匹配当前窗口", color: .green, systemImage: "checkmark.circle.fill", showDot: false)
-                                }
-                                Spacer(minLength: 4)
-                            }
-
-                            HStack(spacing: 6) {
-                                TextField(
-                                    "输入 UU 远控窗口显示的设备名（留空则单窗口自动识别）",
-                                    text: Binding(
-                                        get: { sync.peerName(for: sync.selected) },
-                                        set: { sync.setPeerName($0, for: sync.selected) }
-                                    )
-                                )
-                                .textFieldStyle(.roundedBorder)
-                                .font(.callout)
-
-                                if !currentName.isEmpty {
-                                    Button {
-                                        sync.setPeerName("", for: sync.selected)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("清除设备名称")
-                                    .accessibilityLabel("清除设备名称")
-                                }
-                            }
-
-                            if !sync.detectedWindows.isEmpty {
-                                HStack(spacing: 6) {
-                                    Text("检测到窗口：")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        HStack(spacing: 6) {
-                                            ForEach(sync.detectedWindows, id: \.self) { winName in
-                                                let active = !trimmedName.isEmpty && winName.localizedCaseInsensitiveCompare(trimmedName) == .orderedSame
-                                                Button {
-                                                    sync.setPeerName(winName, for: sync.selected)
-                                                } label: {
-                                                    HStack(spacing: 4) {
-                                                        if active {
-                                                            Image(systemName: "checkmark")
-                                                                .font(.system(size: 9, weight: .bold))
-                                                        }
-                                                        Text(winName)
-                                                            .font(.caption.weight(active ? .semibold : .regular))
-                                                    }
-                                                    .foregroundStyle(active ? Color.accentColor : Color.primary)
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.vertical, 3)
-                                                    .background(
-                                                        (active ? Color.accentColor : Color.secondary).opacity(active ? 0.14 : 0.10),
-                                                        in: Capsule()
-                                                    )
-                                                    .overlay(
-                                                        Capsule().strokeBorder(
-                                                            active ? Color.accentColor.opacity(0.35) : Color.clear,
-                                                            lineWidth: 0.75
-                                                        )
-                                                    )
-                                                }
-                                                .buttonStyle(.plain)
-                                                .help("将此配对设备的 UU 名称设为「\(winName)」")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            Text("填写后只读取名称匹配的 UU 远控窗口，同时打开多个远控窗口也不会误切。")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(10)
-                        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        DeviceNameEditor(sync: sync, peer: sync.selected)
+                            .id(sync.selected)
                     }
 
                     if sync.peers.isEmpty && sync.login == nil {
@@ -1015,6 +955,10 @@ struct SyncSettings: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                    if sync.readerState == .ready || sync.readerState == .connecting {
+                        readerStatusRow
+                    }
+
                     if !sync.activity.isEmpty {
                         HStack(alignment: .firstTextBaseline, spacing: 7) {
                             Image(systemName: "waveform.path.ecg")
@@ -1044,82 +988,120 @@ struct SyncSettings: View {
         .panelCard(padding: 14)
     }
 
+    private var readerStatusRow: some View {
+        let ready = sync.readerState == .ready
+        return HStack(spacing: 6) {
+            if ready {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else {
+                ProgressView().controlSize(.mini)
+            }
+            Text(ready ? "窗口读取器已授权" : "正在连接窗口读取器…")
+                .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+        .accessibilityElement(children: .combine)
+    }
+
     @ViewBuilder
-    private var permissionSection: some View {
+    private var readerSection: some View {
         if sync.needsPermission {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    IconBadge(systemName: "macwindow", color: .orange, size: 34, iconSize: 15)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(sync.standalone ? "UU 窗口与连接读取" : "控制端窗口读取")
-                            .font(.subheadline.weight(.semibold))
-                        Text(
-                            sync.readerMessage.isEmpty
-                                ? (sync.standalone
-                                    ? "控制其他电脑，或无后台被控时自动识别连接方向需要。首次启用会安装独立读取器，之后主助手更新会保留它。"
-                                    : "仅控制其他电脑时需要。首次启用会安装独立读取器，之后主助手更新会保留它。")
-                                : sync.readerMessage
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            switch sync.readerState {
+            case .needsGrant:
+                noticeCard(
+                    icon: "hand.raised.fill",
+                    title: "允许「UU 窗口读取器」使用辅助功能",
+                    message: "在系统设置的「辅助功能」列表中打开「UU 窗口读取器」，这里会自动继续。列表里没有它时，在访达中找到它并拖进列表。"
+                ) {
+                    Button("打开系统设置") { sync.openAccessibilitySettings() }
+                        .buttonStyle(.borderedProminent)
+                    Button("在访达中显示") { sync.revealReader() }
+                        .buttonStyle(.bordered)
+                }
+            case .failed(let message, let reinstall):
+                noticeCard(icon: "exclamationmark.triangle.fill", title: "窗口读取器未运行", message: message) {
+                    if reinstall {
+                        Button("重新安装读取器") { sync.upgradeReader() }
+                            .buttonStyle(.borderedProminent)
+                        Button("在访达中显示") { sync.revealReader() }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Button("立即重试") { sync.authorize() }
+                            .buttonStyle(.borderedProminent)
                     }
-                    Spacer(minLength: 8)
-                    Button(sync.readerConfigured ? "打开辅助功能…" : "启用窗口读取器…") {
-                        sync.authorize()
-                    }
+                }
+            default:
+                noticeCard(
+                    icon: "macwindow",
+                    title: "启用窗口读取器",
+                    message: sync.standalone
+                        ? "用来读取 UU 远控窗口的大小，并识别本机是在控制还是被控。启用后需在系统设置中允许辅助功能。"
+                        : "控制其他电脑时，用来读取 UU 远控窗口的大小。启用后需在系统设置中允许辅助功能。"
+                ) {
+                    Button("启用读取器") { sync.authorize() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        } else if sync.suggestsReaderUpdate {
+            noticeCard(
+                icon: "arrow.triangle.2.circlepath",
+                color: .accentColor,
+                title: "窗口读取器有新版本",
+                message: "新版改进了全屏窗口、多窗口和 iPhone 型号的识别。更新后需要重新允许一次辅助功能；暂不更新可继续使用现有版本。"
+            ) {
+                Button("更新读取器") { sync.upgradeReader() }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
+                Button("暂不更新") { sync.skipReaderUpdate() }
+                    .buttonStyle(.bordered)
             }
-            .panelCard(padding: 14, tint: .orange)
-        } else if sync.readerOutdated {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    IconBadge(systemName: "arrow.triangle.2.circlepath.circle.fill", color: .orange, size: 34, iconSize: 15)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("建议更新窗口读取器")
-                            .font(.subheadline.weight(.semibold))
-                        Text("当前已安装的「UU 窗口读取器」为旧版，更新后支持全屏远控窗口识别、多窗口按设备名匹配及 iPhone 控制端型号识别。更新后如系统提示，请在辅助功能中重新勾选。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 8)
-                    Button("更新读取器…") {
-                        sync.upgradeReader()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-            }
-            .panelCard(padding: 14, tint: .orange)
-        } else if sync.readerMessage == "已授权" {
-            HStack(spacing: 10) {
-                IconBadge(systemName: "checkmark.seal.fill", color: .green, size: 30, iconSize: 14)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("窗口读取器已授权")
-                        .font(.subheadline.weight(.medium))
-                    Text("可自动读取前台 UU 远控窗口画面区尺寸")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .panelCard(padding: 12, tint: .green)
         }
     }
 
-    private var builtInVirtualCard: some View {
-        let tint: Color = sync.builtInVirtualActive ? .green : (sync.builtInVirtual ? .accentColor : .secondary)
-        return HStack(alignment: .center, spacing: 12) {
+    private func noticeCard<Actions: View>(
+        icon: String,
+        color: Color = .orange,
+        title: String,
+        message: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            IconBadge(systemName: icon, color: color, size: 34, iconSize: 15)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8, content: actions)
+                    .controlSize(.small)
+                    .padding(.top, 6)
+            }
+        }
+        .panelCard(padding: 14, tint: color)
+    }
+
+    private var optionsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if sync.standalone && !sync.hasBetterDisplay {
+                builtInVirtualRow
+                Divider().opacity(0.6)
+            }
+            starFlightRow
+        }
+        .panelCard(padding: 14)
+    }
+
+    private var builtInVirtualRow: some View {
+        HStack(alignment: .center, spacing: 12) {
             IconBadge(
                 systemName: "rectangle.on.rectangle",
-                color: tint,
+                color: sync.builtInVirtualActive ? .green : (sync.builtInVirtual ? .accentColor : .secondary),
                 size: 34,
                 iconSize: 15
             )
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text("内置虚拟屏")
                         .font(.subheadline.weight(.medium))
@@ -1127,7 +1109,7 @@ struct SyncSettings: View {
                         StatusPill(text: "运行中", color: .green, showDot: true)
                     }
                 }
-                Text("未安装 BetterDisplay 时，被控端自动启用内置虚拟屏并切换任意 2× HiDPI 分辨率，断开后自动恢复")
+                Text("本机被控时使用虚拟屏匹配窗口大小，断开后恢复原来的屏幕")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1139,10 +1121,9 @@ struct SyncSettings: View {
                 .controlSize(.small)
                 .tint(.accentColor)
         }
-        .panelCard(padding: 14, tint: sync.builtInVirtualActive ? .green : nil)
     }
 
-    private var starFlightCard: some View {
+    private var starFlightRow: some View {
         HStack(alignment: .center, spacing: 12) {
             IconBadge(
                 systemName: "sparkles",
@@ -1153,7 +1134,7 @@ struct SyncSettings: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("星际穿梭过渡")
                     .font(.subheadline.weight(.medium))
-                Text("被控端切换分辨率时，在控制端画面区显示 Metal 过渡效果")
+                Text("对方切换分辨率时，在远控画面上播放过渡动画")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1209,12 +1190,11 @@ struct SyncSettings: View {
                 .controlSize(.small)
                 .tint(.accentColor)
         }
-        .panelCard(padding: 14)
     }
 
     private var footerAndAccountSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("两端登录同一 Tailscale 网络，核对节点名并互选。关闭同步会断开内置节点并保留登录，退出助手后同步停止。")
+            Text("两台 Mac 登录同一个 Tailscale 网络后，互相选择对方即可。关闭同步会保留登录，退出助手后同步停止。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1233,5 +1213,131 @@ struct SyncSettings: View {
             }
         }
         .padding(.horizontal, 2)
+    }
+}
+
+// Shows the saved name as text. A field exists only while the user is editing, so an already
+// filled-in name never takes keyboard focus when the window opens.
+struct DeviceNameEditor: View {
+    @ObservedObject var sync: TailSync
+    let peer: String
+
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    private var name: String { UUViewerMatcher.normalize(sync.peerName(for: peer)) }
+
+    private func isCurrent(_ window: String) -> Bool {
+        !name.isEmpty && window.localizedCaseInsensitiveCompare(name) == .orderedSame
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("UU 设备名称")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if editing {
+                    TextField("与 UU 远控窗口顶部显示的名称一致", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout)
+                        .focused($focused)
+                        .onSubmit(commit)
+                        .onExitCommand(perform: cancel)
+                        .onAppear { focused = true }
+                        // Fires for every way of leaving the field. FocusState can miss AppKit resigns.
+                        .onReceive(NotificationCenter.default.publisher(for: NSControl.textDidEndEditingNotification)) { _ in
+                            commit()
+                        }
+                        .accessibilityLabel("UU 设备名称")
+                    Button("完成", action: commit)
+                } else {
+                    Text(name.isEmpty ? "自动识别" : name)
+                        .font(.callout.weight(name.isEmpty ? .regular : .medium))
+                        .foregroundStyle(name.isEmpty ? .secondary : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(name)
+                    if sync.detectedWindows.contains(where: isCurrent) {
+                        StatusPill(text: "已匹配当前窗口", color: .green, systemImage: "checkmark.circle.fill", showDot: false)
+                            .fixedSize()
+                    }
+                    Spacer(minLength: 4)
+                    if !name.isEmpty {
+                        Button("清除") { sync.setPeerName("", for: peer) }
+                            .help("清除名称，改为自动识别")
+                    }
+                    Button(name.isEmpty ? "填写" : "编辑", action: beginEditing)
+                }
+            }
+            .controlSize(.small)
+            .frame(minHeight: 22)
+
+            if !sync.detectedWindows.isEmpty {
+                HStack(spacing: 6) {
+                    Text("已打开的窗口")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(sync.detectedWindows, id: \.self, content: windowChip)
+                        }
+                    }
+                }
+            }
+
+            Text(name.isEmpty
+                ? "只打开一个远控窗口时会自动识别。同时打开多个时，请选择或填写这台设备的名称。"
+                : "只读取名称一致的 UU 远控窗口。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onDisappear(perform: commit)
+    }
+
+    private func windowChip(_ window: String) -> some View {
+        let active = isCurrent(window)
+        return Button {
+            // End editing first so losing focus cannot write the draft over this choice.
+            editing = false
+            sync.setPeerName(window, for: peer)
+        } label: {
+            HStack(spacing: 4) {
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                }
+                Text(window)
+                    .font(.caption.weight(active ? .semibold : .regular))
+            }
+            .foregroundStyle(active ? Color.accentColor : Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background((active ? Color.accentColor : Color.secondary).opacity(active ? 0.14 : 0.10), in: Capsule())
+            .overlay(Capsule().strokeBorder(active ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("将这台设备的名称设为「\(window)」")
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func beginEditing() {
+        draft = name
+        editing = true
+    }
+
+    private func commit() {
+        guard editing else { return }
+        editing = false
+        sync.setPeerName(UUViewerMatcher.normalize(draft), for: peer)
+    }
+
+    private func cancel() {
+        editing = false
     }
 }

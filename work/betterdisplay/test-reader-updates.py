@@ -96,8 +96,35 @@ check(UUViewerMatcher.resolve(sample:r,targetName:"") == .matched(width:1748,hei
 check(UUViewerMatcher.resolve(sample:r,targetName:"Mac mini M4 Pro") == .legacyNeedsUpgrade(target:"Mac mini M4 Pro"))
 // Explicit upgrade replaces modified/older reader cleanly
 let upgraded = try ReaderInstall.replace(in:dir,archive:next)
-check(upgraded == newer)
-check((try ReaderInstall.prepare(in:dir,archive:next,pinned:upgraded,consent:false)) == newer)
+check(upgraded.identity == newer && !upgraded.keptGrant)
+check((try ReaderInstall.prepare(in:dir,archive:next,pinned:upgraded.identity,consent:false)) == newer)
+
+// Ad-hoc readers are bound to their hash: an update never replaces them silently
+let adhoc = tmp.appendingPathComponent("adhoc")
+let adhocID = try ReaderInstall.prepare(in:adhoc,archive:first,pinned:nil,consent:true)
+check(ReaderInstall.refresh(in:adhoc,archive:next,pinned:adhocID) == nil)
+check((try ReaderInstall.prepare(in:adhoc,archive:next,pinned:adhocID,consent:false)) == adhocID)
+// A stable signing requirement lets a newer build take over and keep the grant
+let stableFirst = tmp.appendingPathComponent("stable-first.zip"), stableNext = tmp.appendingPathComponent("stable-next.zip")
+let stable = tmp.appendingPathComponent("stable")
+let stableID = try ReaderInstall.prepare(in:stable,archive:stableFirst,pinned:nil,consent:true)
+check(ReaderInstall.refresh(in:stable,archive:stableNext,pinned:adhocID) == nil)
+check(ReaderInstall.refresh(in:stable,archive:stableFirst,pinned:stableID) == nil)
+let refreshed = ReaderInstall.refresh(in:stable,archive:stableNext,pinned:stableID)
+check(refreshed != nil && refreshed != stableID)
+check((try ReaderInstall.prepare(in:stable,archive:stableNext,pinned:refreshed,consent:false)) == refreshed)
+check(ReaderInstall.refresh(in:stable,archive:stableFirst,pinned:refreshed!) == nil)
+check((try ReaderInstall.replace(in:stable,archive:stableNext)).keptGrant)
+check((try FileManager.default.contentsOfDirectory(atPath:stable.path)) == [ReaderFiles.appName])
+
+// Reconnecting is not reported as a missing permission, and retries never give up
+check(!ReaderState.connecting.needsAttention && !ReaderState.ready.needsAttention)
+check(ReaderState.needsGrant.needsAttention && ReaderState.notInstalled.needsAttention)
+var retry = ReaderRetry()
+check(!retry.due(silentFor:2) && retry.due(silentFor:3.5) && retry.due(silentFor:3.5) && !retry.exhausted)
+check(retry.due(silentFor:3.5) && retry.exhausted && !retry.due(silentFor:14) && retry.due(silentFor:16))
+retry.reset()
+check(!retry.exhausted)
 print("Reader install consent, update identity/inode, modified bundle rejection, stale lease, sample validation and multi-window matching passed")
 """
 def run(*args):
@@ -116,6 +143,9 @@ with tempfile.TemporaryDirectory() as name:
         run("plutil","-replace","CFBundleVersion","-string",str(build),app/"Contents/Info.plist")
         run("codesign","--force","--sign","-",app)
         run("ditto","-c","-k","--norsrc","--keepParent",app,tmp/(tag+".zip"))
+        # Same identifier-only requirement in both builds stands in for a shared certificate.
+        run("codesign","--force","--sign","-","-r=designated => identifier \"local.uudisplay.windowreader\"",app)
+        run("ditto","-c","-k","--norsrc","--keepParent",app,tmp/("stable-"+tag+".zip"))
     script = tmp / "main.swift"
     script.write_text(tests)
     run("swiftc","-target","arm64-apple-macosx14.0","-module-cache-path",root/"cache",root/"ReaderClient.swift",root/"ReaderProtocol.swift",script,"-o",tmp/"test")
